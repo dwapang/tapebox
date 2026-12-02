@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "Tapebox"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 DEFAULT_PORT = 8765
 IS_FROZEN = getattr(sys, "frozen", False)
 
@@ -1008,7 +1008,8 @@ def _open_in_explorer(target_path: str) -> None:
     path = Path(target_path).resolve()
     if os.name == "nt":
         if path.is_file():
-            subprocess.Popen(["explorer", f"/select,{path}"])
+            # Pass raw command string so subprocess.list2cmdline does not quote /select,
+            subprocess.Popen(f'explorer.exe /select,"{path}"')
         elif path.is_dir():
             os.startfile(str(path))  # type: ignore[attr-defined]
     elif sys.platform == "darwin":
@@ -1234,22 +1235,36 @@ def make_handler(
                     target = str(body.get("path") or manager.settings["download_dir"])
                     resolved = Path(target).resolve()
                     allowed_root = Path(manager.settings["download_dir"]).resolve()
+                    jobs = manager.list_jobs()
                     known_paths = {
                         Path(j["filepath"]).resolve()
-                        for j in manager.list_jobs()
+                        for j in jobs
                         if j.get("filepath")
+                    }
+                    known_dirs = {
+                        Path(j["output_dir"]).resolve()
+                        for j in jobs
+                        if j.get("output_dir")
                     }
                     is_allowed = (
                         resolved == allowed_root
                         or allowed_root in resolved.parents
                         or resolved in known_paths
+                        or resolved in known_dirs
                     )
                     if not is_allowed:
                         self._send_json(HTTPStatus.FORBIDDEN, {"error": "Path is outside allowed folders."})
                         return
                     if not resolved.exists():
-                        resolved = allowed_root
-                        resolved.mkdir(parents=True, exist_ok=True)
+                        if resolved.parent.exists() and (
+                            resolved.parent == allowed_root
+                            or allowed_root in resolved.parent.parents
+                            or resolved.parent in known_dirs
+                        ):
+                            resolved = resolved.parent
+                        else:
+                            resolved = allowed_root
+                            resolved.mkdir(parents=True, exist_ok=True)
                     _open_in_explorer(str(resolved))
                     self._send_json(HTTPStatus.OK, {"ok": True})
                     return

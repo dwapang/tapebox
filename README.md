@@ -6,8 +6,8 @@ A modern personal desktop video and audio downloader powered by [`yt-dlp`](https
 
 1. Go to [**Releases**](https://github.com/dwapang/tapebox/releases/latest).
 2. Download either:
-   - **`Tapebox-Setup-v1.0.0.exe`** — Standard Windows installer (bundles FFmpeg, creates Start Menu & Desktop shortcuts, no extra setup required).
-   - **`Tapebox-Portable-v1.0.0-win64.zip`** — Extract anywhere and run `Tapebox.exe`.
+   - **`Tapebox-Setup-v1.0.1.exe`** — Standard Windows installer (bundles FFmpeg, creates Start Menu & Desktop shortcuts, no extra setup required).
+   - **`Tapebox-Portable-v1.0.1-win64.zip`** — Extract anywhere and run `Tapebox.exe`.
 3. Open **Tapebox** — it runs quietly in the background without any command-prompt window. Use the power button in the top-left of the sidebar to stop the background service.
 
 ## Features

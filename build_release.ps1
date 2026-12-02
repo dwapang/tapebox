@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Root
 
-$Version = "1.0.0"
+$Version = "1.0.1"
 
 Write-Host "Cleaning previous build outputs..."
 Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "build", "dist", "release"
