@@ -1,0 +1,14 @@
+# Local runtime & personal user data (never commit user history/settings)
+data/
+__pycache__/
+*.pyc
+*.log
+
+# Build & release artifacts
+build/
+dist/
+release/
+*.spec
+
+# Machine-specific local shortcuts
+*.lnk
