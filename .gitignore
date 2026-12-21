@@ -9,6 +9,9 @@ build/
 dist/
 release/
 *.spec
+tapebox-rs/src-tauri/target/
+tapebox-rs/src-tauri/gen/
+tapebox-rs/src-tauri/bin/
 
 # Machine-specific local shortcuts
 *.lnk

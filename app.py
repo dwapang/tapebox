@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import collections
 import json
+import math
 import mimetypes
 import os
 import queue
@@ -11,6 +13,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -38,9 +41,10 @@ else:
     DATA_DIR = BASE_DIR / "data"
 
 # Under pythonw.exe or --noconsole on Windows, stdout/stderr are None; redirect to a local log file.
-if sys.stdout is None or sys.stderr is None:
+# Skip redirection for --pick-folder helper subprocesses so stdout stays clean and logs aren't touched.
+if "--pick-folder" not in sys.argv and (sys.stdout is None or sys.stderr is None):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    _log_file = open(DATA_DIR / "app.log", "w", encoding="utf-8", buffering=1)
+    _log_file = open(DATA_DIR / "app.log", "a", encoding="utf-8", buffering=1)
     if sys.stdout is None:
         sys.stdout = _log_file
     if sys.stderr is None:
@@ -91,17 +95,367 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 
 
 class DownloadCancelled(Exception):
-    """Raised inside yt-dlp progress hook when a user cancels a job."""
+    """Raised inside yt-dlp progress hook or runner when a user cancels a job."""
+
+
+_ACTIVE_JOB_CTX = threading.local()
+_TRACKED_POPEN_LOCK = threading.Lock()
+_TRACKED_POPEN_INSTALLED = False
+
+
+def _terminate_process_tree(proc: subprocess.Popen[Any]) -> None:
+    """Forcefully terminate a subprocess and any child processes (such as Scoop shims)."""
+    pid = getattr(proc, "pid", None)
+    if pid and os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=5,
+            )
+        except Exception:
+            pass
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except Exception:
+        pass
+
+
+def _parse_ffmpeg_out_time(raw: str) -> float | None:
+    """Parse ffmpeg -progress time strings (HH:MM:SS.ffffff) into seconds."""
+    text = raw.strip()
+    if not text or text == "N/A":
+        return None
+    parts = text.split(":")
+    if len(parts) != 3:
+        return None
+    try:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    except ValueError:
+        return None
+
+
+def _parse_ffmpeg_speed(raw: str) -> float | None:
+    """Parse ffmpeg -progress speed value (e.g. '3.95x') into a float multiplier."""
+    text = raw.strip()
+    if not text or text == "N/A":
+        return None
+    if text.endswith("x"):
+        text = text[:-1]
+    try:
+        val = float(text)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def _inject_ffmpeg_progress_args(args: list[str]) -> tuple[list[str], float | None, str | None]:
+    """Enable -loglevel error and -progress pipe:1 on FFmpegFD calls and inspect output target."""
+    cleaned: list[str] = []
+    max_t: float | None = None
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = str(args[i])
+        if tok == "-loglevel" and i + 1 < n and str(args[i + 1]).lower() == "quiet":
+            cleaned.extend(["-loglevel", "error"])
+            i += 2
+            continue
+        if tok == "-t" and i + 1 < n:
+            try:
+                t_val = float(args[i + 1])
+                if t_val > 0 and t_val != float("inf"):
+                    max_t = t_val if max_t is None else max(max_t, t_val)
+            except ValueError:
+                pass
+        cleaned.append(tok)
+        i += 1
+
+    out_target: str | None = None
+    if len(cleaned) >= 2:
+        raw_last = cleaned[-1]
+        out_target = raw_last[5:] if raw_last.startswith("file:") else raw_last
+
+    insert_at = 2 if len(cleaned) >= 2 and cleaned[1] == "-y" else 1
+    injected = cleaned[:insert_at] + ["-progress", "pipe:1", "-nostats"] + cleaned[insert_at:]
+    return injected, max_t, out_target
+
+
+class _JobExecutionContext:
+    """Per-job state bridging yt-dlp/ffmpeg subprocesses with DownloadManager."""
+
+    def __init__(
+        self,
+        job_id: str,
+        cancel_flag: threading.Event,
+        clip_mode: bool = False,
+        target_duration_sec: float | None = None,
+        progress_cb: Any = None,
+    ) -> None:
+        self.job_id = job_id
+        self.cancel_flag = cancel_flag
+        self.clip_mode = clip_mode
+        self.target_duration_sec = target_duration_sec
+        self.progress_cb = progress_cb
+        self._proc_lock = threading.Lock()
+        self.active_procs: set[subprocess.Popen[Any]] = set()
+        self.temp_files: list[str] = []
+        self._error_lines: collections.deque[str] = collections.deque(maxlen=6)
+
+    def add_error_line(self, line: str) -> None:
+        with self._proc_lock:
+            self._error_lines.append(line)
+
+    def error_tail(self) -> str:
+        with self._proc_lock:
+            return "\n".join(self._error_lines)
+
+    def add_proc(self, proc: subprocess.Popen[Any]) -> None:
+        with self._proc_lock:
+            self.active_procs.add(proc)
+
+    def remove_proc(self, proc: subprocess.Popen[Any]) -> None:
+        with self._proc_lock:
+            self.active_procs.discard(proc)
+
+    def add_temp_file(self, path: str | None) -> None:
+        if not path:
+            return
+        with self._proc_lock:
+            if path not in self.temp_files:
+                self.temp_files.append(path)
+
+    def terminate_all(self) -> None:
+        with self._proc_lock:
+            procs = list(self.active_procs)
+        for proc in procs:
+            _terminate_process_tree(proc)
+
+    def abort_async(self) -> None:
+        threading.Thread(target=self.terminate_all, name=f"kill-{self.job_id}", daemon=True).start()
+
+    def cleanup_temp_files(self) -> None:
+        with self._proc_lock:
+            paths = list(self.temp_files)
+        for raw_path in paths:
+            for candidate in (Path(raw_path), Path(f"{raw_path}.ytdl")):
+                try:
+                    if candidate.is_file() and (
+                        candidate.name.endswith(".part")
+                        or candidate.name.endswith(".ytdl")
+                        or ".part-" in candidate.name
+                    ):
+                        candidate.unlink()
+                except OSError:
+                    pass
+
+
+_BaseYtDlpPopen = yt_dlp.utils.Popen
+
+
+class _TrackedYtDlpPopen(_BaseYtDlpPopen):  # type: ignore[valid-type, misc]
+    """Tracks yt-dlp ffmpeg subprocesses for instant cancellation and live clip progress."""
+
+    def __init__(self, args: Any, *remaining: Any, **kwargs: Any) -> None:
+        ctx: _JobExecutionContext | None = getattr(_ACTIVE_JOB_CTX, "ctx", None)
+        if ctx and ctx.cancel_flag.is_set():
+            raise DownloadCancelled("Download cancelled by user")
+
+        self._tapebox_ctx = ctx
+        self._stdout_thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
+
+        monitor_progress = False
+        if (
+            ctx is not None
+            and kwargs.get("stdout") is None
+            and isinstance(args, (list, tuple))
+            and args
+        ):
+            raw_exe = args[0].decode("utf-8", "replace") if isinstance(args[0], (bytes, bytearray)) else str(args[0])
+            raw_last = args[-1].decode("utf-8", "replace") if isinstance(args[-1], (bytes, bytearray)) else str(args[-1])
+            if (
+                "ffmpeg" in Path(raw_exe).name.lower()
+                and "-progress" not in args
+                and b"-progress" not in args
+                and raw_last not in {"-", "pipe:", "pipe:1"}
+            ):
+                decoded_args = [
+                    a.decode("utf-8", "replace") if isinstance(a, (bytes, bytearray)) else str(a)
+                    for a in args
+                ]
+                injected, max_t, out_target = _inject_ffmpeg_progress_args(decoded_args)
+                args = injected
+                if ctx.target_duration_sec is None and max_t is not None:
+                    ctx.target_duration_sec = max_t
+                if out_target:
+                    ctx.add_temp_file(out_target)
+                kwargs["stdout"] = subprocess.PIPE
+                if kwargs.get("stderr") is None:
+                    kwargs["stderr"] = subprocess.PIPE
+                monitor_progress = True
+
+        super().__init__(args, *remaining, **kwargs)
+
+        if ctx is not None:
+            ctx.add_proc(self)
+            if ctx.cancel_flag.is_set():
+                _terminate_process_tree(self)
+                try:
+                    super().wait(timeout=2.0)
+                except Exception:
+                    pass
+                for stream in (self.stdin, self.stdout, self.stderr):
+                    try:
+                        if stream is not None:
+                            stream.close()
+                    except Exception:
+                        pass
+                ctx.remove_proc(self)
+                raise DownloadCancelled("Download cancelled by user")
+
+            if monitor_progress:
+                if self.stderr is not None:
+                    self._stderr_thread = threading.Thread(
+                        target=self._drain_stderr, daemon=True
+                    )
+                    self._stderr_thread.start()
+                if self.stdout is not None:
+                    self._stdout_thread = threading.Thread(
+                        target=self._read_progress, daemon=True
+                    )
+                    self._stdout_thread.start()
+
+    def _drain_stderr(self) -> None:
+        ctx = self._tapebox_ctx
+        stream = self.stderr
+        if stream is None:
+            return
+        try:
+            for raw_line in stream:
+                line = (
+                    raw_line.decode("utf-8", "replace")
+                    if isinstance(raw_line, (bytes, bytearray))
+                    else str(raw_line)
+                ).strip()
+                if line and ctx is not None:
+                    ctx.add_error_line(line)
+        except Exception:
+            pass
+
+    def _read_progress(self) -> None:
+        ctx = self._tapebox_ctx
+        stream = self.stdout
+        if stream is None or ctx is None:
+            return
+        block: dict[str, str] = {}
+        try:
+            for raw_line in stream:
+                if ctx.cancel_flag.is_set():
+                    _terminate_process_tree(self)
+                    break
+                line = (
+                    raw_line.decode("utf-8", "replace")
+                    if isinstance(raw_line, (bytes, bytearray))
+                    else str(raw_line)
+                ).strip()
+                if not line or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                block[k] = v
+                if k == "progress":
+                    out_sec: float | None = None
+                    if "out_time_us" in block and block["out_time_us"] not in {"", "N/A"}:
+                        try:
+                            out_sec = max(0.0, int(block["out_time_us"]) / 1_000_000.0)
+                        except ValueError:
+                            out_sec = None
+                    if out_sec is None and "out_time" in block:
+                        out_sec = _parse_ffmpeg_out_time(block["out_time"])
+                    total_size = 0
+                    if "total_size" in block and block["total_size"] not in {"", "N/A"}:
+                        try:
+                            total_size = max(0, int(block["total_size"]))
+                        except ValueError:
+                            total_size = 0
+                    speed_mult = _parse_ffmpeg_speed(block.get("speed", ""))
+                    if ctx.progress_cb is not None:
+                        ctx.progress_cb(
+                            out_sec,
+                            total_size,
+                            speed_mult,
+                            block.get("speed", "").strip(),
+                        )
+                    block.clear()
+        except Exception:
+            pass
+
+    def wait(self, timeout: float | None = None) -> int:
+        try:
+            return super().wait(timeout=timeout)
+        finally:
+            if self.poll() is not None:
+                if self._stdout_thread is not None:
+                    self._stdout_thread.join(timeout=1.5)
+                if self._stderr_thread is not None:
+                    self._stderr_thread.join(timeout=1.5)
+                if self._tapebox_ctx is not None:
+                    self._tapebox_ctx.remove_proc(self)
+
+
+def _install_tracked_popen() -> None:
+    """Install tracked Popen across yt-dlp external downloader and postprocessor modules."""
+    global _TRACKED_POPEN_INSTALLED
+    with _TRACKED_POPEN_LOCK:
+        if _TRACKED_POPEN_INSTALLED:
+            return
+        import yt_dlp.downloader.external as ytdlp_external
+        import yt_dlp.postprocessor.ffmpeg as ytdlp_ffmpeg
+
+        yt_dlp.utils.Popen = _TrackedYtDlpPopen  # type: ignore[attr-defined]
+        ytdlp_external.Popen = _TrackedYtDlpPopen  # type: ignore[attr-defined]
+        ytdlp_ffmpeg.Popen = _TrackedYtDlpPopen  # type: ignore[attr-defined]
+        _TRACKED_POPEN_INSTALLED = True
+
+
+_install_tracked_popen()
 
 
 def _ensure_data_dir() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    """Write JSON atomically via a sibling temp file so crashes cannot truncate state."""
+    _ensure_data_dir()
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _format_duration(seconds: float | int | None) -> str:
     if seconds is None:
         return ""
-    total = int(seconds)
+    try:
+        val = float(seconds)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(val):
+        return ""
+    total = max(0, int(val))
     hours, rem = divmod(total, 3600)
     minutes, secs = divmod(rem, 60)
     if hours > 0:
@@ -110,10 +464,15 @@ def _format_duration(seconds: float | int | None) -> str:
 
 
 def _format_bytes(size: float | int | None) -> str:
-    if not size or size <= 0:
+    if size is None:
+        return ""
+    try:
+        value = float(size)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(value) or value <= 0:
         return ""
     units = ["B", "KB", "MB", "GB", "TB"]
-    value = float(size)
     for unit in units:
         if value < 1024 or unit == units[-1]:
             return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
@@ -157,10 +516,16 @@ def _parse_timecode(raw: Any) -> float | None:
         nums = [float(p) for p in parts]
     except ValueError as exc:
         raise ValueError(f"Invalid timecode '{text}'. Use MM:SS or HH:MM:SS.") from exc
+    if any(not math.isfinite(n) for n in nums):
+        raise ValueError(f"Invalid timecode '{text}'. Use MM:SS or HH:MM:SS.")
     if any(n < 0 for n in nums):
         raise ValueError("Clip times cannot be negative.")
     if len(nums) == 2:
+        if nums[1] >= 60:
+            raise ValueError(f"Invalid timecode '{text}'. Seconds must be less than 60.")
         return nums[0] * 60 + nums[1]
+    if nums[1] >= 60 or nums[2] >= 60:
+        raise ValueError(f"Invalid timecode '{text}'. Minutes and seconds must be less than 60.")
     return nums[0] * 3600 + nums[1] * 60 + nums[2]
 
 
@@ -194,15 +559,15 @@ class EventBus:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._subscribers: list[queue.Queue[str]] = []
+        self._subscribers: list[queue.Queue[str | None]] = []
 
-    def subscribe(self) -> queue.Queue[str]:
-        q: queue.Queue[str] = queue.Queue(maxsize=200)
+    def subscribe(self) -> queue.Queue[str | None]:
+        q: queue.Queue[str | None] = queue.Queue(maxsize=200)
         with self._lock:
             self._subscribers.append(q)
         return q
 
-    def unsubscribe(self, q: queue.Queue[str]) -> None:
+    def unsubscribe(self, q: queue.Queue[str | None]) -> None:
         with self._lock:
             if q in self._subscribers:
                 self._subscribers.remove(q)
@@ -210,7 +575,7 @@ class EventBus:
     def publish(self, event: str, payload: Any) -> None:
         data = json.dumps({"event": event, "data": payload}, ensure_ascii=False)
         with self._lock:
-            dead: list[queue.Queue[str]] = []
+            dead: list[queue.Queue[str | None]] = []
             for q in self._subscribers:
                 try:
                     q.put_nowait(data)
@@ -218,6 +583,14 @@ class EventBus:
                     dead.append(q)
             for q in dead:
                 self._subscribers.remove(q)
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass
 
 
 class YtDlpSilentLogger:
@@ -246,17 +619,25 @@ class DownloadManager:
         _ensure_data_dir()
         self.bus = bus
         self._lock = threading.RLock()
+        self._save_lock = threading.Lock()
         self.settings = self._load_settings()
         self.jobs: dict[str, dict[str, Any]] = {}
         self.job_order: list[str] = []
         self._cancel_flags: dict[str, threading.Event] = {}
-        self._task_queue: queue.Queue[str] = queue.Queue()
+        self._job_contexts: dict[str, _JobExecutionContext] = {}
+        self._task_queue: queue.Queue[tuple[str, threading.Event]] = queue.Queue()
         self._workers: list[threading.Thread] = []
         self._running = True
         self._last_sse_emit: dict[str, float] = {}
 
         self._load_history()
         self._ensure_workers()
+
+    @staticmethod
+    def _bump_seq(job: dict[str, Any]) -> int:
+        next_seq = int(job.get("seq") or 0) + 1
+        job["seq"] = next_seq
+        return next_seq
 
     def _load_settings(self) -> dict[str, Any]:
         settings = dict(DEFAULT_SETTINGS)
@@ -270,11 +651,10 @@ class DownloadManager:
         return settings
 
     def _save_settings(self) -> None:
-        _ensure_data_dir()
-        SETTINGS_FILE.write_text(
-            json.dumps(self.settings, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        with self._save_lock:
+            with self._lock:
+                snapshot = dict(self.settings)
+            _atomic_write_json(SETTINGS_FILE, snapshot)
 
     def _load_history(self) -> None:
         if not HISTORY_FILE.exists():
@@ -291,35 +671,41 @@ class DownloadManager:
                         item["status_text"] = "Interrupted when app closed"
                     fallback_name = Path(item["filepath"]).stem if item.get("filepath") else item.get("url", "Untitled media")
                     item["title"] = _clean_title(item.get("title"), _clean_title(fallback_name, "Untitled media"))
+                    item.setdefault("seq", 0)
                     self.jobs[item["id"]] = item
                     self.job_order.append(item["id"])
         except Exception:
             pass
 
     def _save_history(self) -> None:
-        _ensure_data_dir()
-        with self._lock:
-            snapshot = [self.jobs[jid] for jid in self.job_order if jid in self.jobs][:100]
-        HISTORY_FILE.write_text(
-            json.dumps(snapshot, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        with self._save_lock:
+            with self._lock:
+                snapshot = [dict(self.jobs[jid]) for jid in self.job_order if jid in self.jobs][:100]
+            _atomic_write_json(HISTORY_FILE, snapshot)
+
+    def _desired_worker_count(self) -> int:
+        return max(1, min(4, int(self.settings.get("concurrent_downloads", 2))))
 
     def _ensure_workers(self) -> None:
-        desired = max(1, min(4, int(self.settings.get("concurrent_downloads", 2))))
-        while len(self._workers) < desired:
-            idx = len(self._workers) + 1
-            t = threading.Thread(target=self._worker_loop, name=f"dl-worker-{idx}", daemon=True)
-            t.start()
-            self._workers.append(t)
+        with self._lock:
+            desired = self._desired_worker_count()
+            self._workers = [t for t in self._workers if t.is_alive()]
+            while len(self._workers) < desired:
+                idx = len(self._workers) + 1
+                t = threading.Thread(target=self._worker_loop, name=f"dl-worker-{idx}", daemon=True)
+                self._workers.append(t)
+                t.start()
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             if "download_dir" in patch:
                 raw_dir = str(patch["download_dir"]).strip()
                 if raw_dir:
-                    resolved = str(Path(raw_dir).expanduser().resolve())
-                    Path(resolved).mkdir(parents=True, exist_ok=True)
+                    try:
+                        resolved = str(Path(raw_dir).expanduser().resolve())
+                        Path(resolved).mkdir(parents=True, exist_ok=True)
+                    except OSError as exc:
+                        raise ValueError(f"Could not access or create download folder: {exc}") from exc
                     self.settings["download_dir"] = resolved
 
             if "filename_style" in patch and patch["filename_style"] in FILENAME_TEMPLATES:
@@ -449,7 +835,7 @@ class DownloadManager:
             height = fmt.get("height")
             if height and vcodec and vcodec != "none":
                 h = int(height)
-                current = height_sizes.get(h, 0)
+                current = height_sizes.setdefault(h, 0)
                 if size and int(size) > current:
                     height_sizes[h] = int(size)
 
@@ -588,7 +974,7 @@ class DownloadManager:
             raise ValueError("Clip end time must be greater than start time.")
         has_clip = clip_start_sec is not None or clip_end_sec is not None
 
-        created: list[dict[str, Any]] = []
+        created: list[tuple[dict[str, Any], threading.Event]] = []
         for item in items:
             url = str(item.get("url", "")).strip()
             parsed = urllib.parse.urlparse(url)
@@ -608,6 +994,7 @@ class DownloadManager:
 
             job: dict[str, Any] = {
                 "id": job_id,
+                "seq": 1,
                 "url": url,
                 "title": _clean_title(item.get("title"), url),
                 "uploader": str(item.get("uploader") or ""),
@@ -634,20 +1021,24 @@ class DownloadManager:
                 "raw_error": "",
                 "created_at": time.time(),
             }
+            cancel_flag = threading.Event()
             with self._lock:
                 self.jobs[job_id] = job
                 self.job_order.insert(0, job_id)
-                self._cancel_flags[job_id] = threading.Event()
-                self._task_queue.put(job_id)
-                created.append(dict(job))
+                self._cancel_flags[job_id] = cancel_flag
+                created.append((dict(job), cancel_flag))
 
         if not created:
             raise ValueError("No valid http:// or https:// links were found.")
 
+        # Persist and publish queued events BEFORE enqueueing workers so a fast worker cannot
+        # emit "downloading" before "job_added" reaches the browser.
         self._save_history()
-        for job in created:
+        for job, _ in created:
             self.bus.publish("job_added", job)
-        return created
+        for job, cancel_flag in created:
+            self._task_queue.put((job["id"], cancel_flag))
+        return [job for job, _ in created]
 
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -662,13 +1053,18 @@ class DownloadManager:
             )
 
     def cancel_job(self, job_id: str) -> dict[str, Any] | None:
+        ctx: _JobExecutionContext | None = None
         with self._lock:
             job = self.jobs.get(job_id)
             if not job:
                 return None
+            if job["status"] in {"completed", "error", "cancelled"}:
+                return dict(job)
             flag = self._cancel_flags.get(job_id)
             if flag:
                 flag.set()
+            ctx = self._job_contexts.get(job_id)
+            self._bump_seq(job)
             if job["status"] == "queued":
                 job["status"] = "cancelled"
                 job["status_text"] = "Cancelled"
@@ -678,6 +1074,8 @@ class DownloadManager:
                 updated = dict(job)
         self._save_history()
         self.bus.publish("job_update", updated)
+        if ctx is not None:
+            ctx.abort_async()
         return updated
 
     def retry_job(self, job_id: str) -> dict[str, Any] | None:
@@ -690,14 +1088,28 @@ class DownloadManager:
             job["progress"] = 0.0
             job["speed_text"] = ""
             job["eta_text"] = ""
+            job["size_text"] = ""
+            job["filepath"] = ""
             job["error"] = ""
             job["raw_error"] = ""
-            self._cancel_flags[job_id] = threading.Event()
-            self._task_queue.put(job_id)
+            self._bump_seq(job)
+            new_flag = threading.Event()
+            self._cancel_flags[job_id] = new_flag
             updated = dict(job)
         self._save_history()
         self.bus.publish("job_update", updated)
+        self._task_queue.put((job_id, new_flag))
         return updated
+
+    def shutdown_all(self) -> None:
+        """Stop queue workers and forcefully abort any running download subprocesses."""
+        self._running = False
+        with self._lock:
+            for flag in self._cancel_flags.values():
+                flag.set()
+            contexts = list(self._job_contexts.values())
+        for ctx in contexts:
+            ctx.terminate_all()
 
     def remove_job(self, job_id: str) -> bool:
         with self._lock:
@@ -708,6 +1120,7 @@ class DownloadManager:
             if job_id in self.job_order:
                 self.job_order.remove(job_id)
             self._cancel_flags.pop(job_id, None)
+            self._last_sse_emit.pop(job_id, None)
         self._save_history()
         self.bus.publish("job_removed", {"id": job_id})
         return True
@@ -721,6 +1134,7 @@ class DownloadManager:
                     self.jobs.pop(jid, None)
                     self.job_order.remove(jid)
                     self._cancel_flags.pop(jid, None)
+                    self._last_sse_emit.pop(jid, None)
                     removed_ids.append(jid)
         if removed_ids:
             self._save_history()
@@ -729,12 +1143,12 @@ class DownloadManager:
 
     def _emit_job(self, job_id: str, throttle: bool = False) -> None:
         now = time.monotonic()
-        if throttle:
-            last = self._last_sse_emit.get(job_id, 0.0)
-            if now - last < 0.18:
-                return
-        self._last_sse_emit[job_id] = now
         with self._lock:
+            if throttle:
+                last = self._last_sse_emit.get(job_id, 0.0)
+                if now - last < 0.18:
+                    return
+            self._last_sse_emit[job_id] = now
             job = self.jobs.get(job_id)
             if not job:
                 return
@@ -742,198 +1156,316 @@ class DownloadManager:
         self.bus.publish("job_update", snapshot)
 
     def _worker_loop(self) -> None:
+        me = threading.current_thread()
         while self._running:
+            with self._lock:
+                if len(self._workers) > self._desired_worker_count() and me in self._workers:
+                    self._workers.remove(me)
+                    return
             try:
-                job_id = self._task_queue.get(timeout=0.5)
+                job_id, expected_flag = self._task_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
 
             try:
-                self._run_job(job_id)
+                if self._running:
+                    self._run_job(job_id, expected_flag)
+            except Exception as exc:
+                print(f"Worker error handling job {job_id}: {exc}", file=sys.stderr)
             finally:
                 self._task_queue.task_done()
 
-    def _run_job(self, job_id: str) -> None:
+    def _run_job(self, job_id: str, expected_flag: threading.Event | None = None) -> None:
         with self._lock:
             job = self.jobs.get(job_id)
             cancel_flag = self._cancel_flags.get(job_id)
-            if not job or (cancel_flag and cancel_flag.is_set()):
-                if job:
+            if not job:
+                return
+            if expected_flag is not None and cancel_flag is not expected_flag:
+                # Stale queue entry from before a cancel+retry; skip so the job never runs twice.
+                return
+            if cancel_flag and cancel_flag.is_set():
+                if job["status"] != "cancelled":
                     job["status"] = "cancelled"
                     job["status_text"] = "Cancelled"
+                    self._bump_seq(job)
                     self._emit_job(job_id)
                     self._save_history()
                 return
 
+            has_clip = (
+                job.get("clip_start_sec") is not None or job.get("clip_end_sec") is not None
+            )
+            initial_clip_target: float | None = None
+            if has_clip and job.get("clip_end_sec") is not None:
+                start_val = float(job.get("clip_start_sec") or 0.0)
+                initial_clip_target = max(0.5, float(job["clip_end_sec"]) - start_val)
+
             job["status"] = "downloading"
-            job["status_text"] = "Fetching stream info…"
+            job["status_text"] = (
+                "Preparing clip download…" if has_clip else "Fetching stream info…"
+            )
             job["progress"] = 0.0
+            job["speed_text"] = ""
+            job["eta_text"] = ""
+            job["size_text"] = ""
+            job["error"] = ""
+            job["raw_error"] = ""
+            self._bump_seq(job)
             snapshot = dict(job)
 
         self._emit_job(job_id)
 
-        logger = YtDlpSilentLogger()
-        opts = self._base_ydl_opts()
-        opts["logger"] = logger
-        opts["noplaylist"] = True
-
-        template = FILENAME_TEMPLATES.get(
-            self.settings.get("filename_style", "clean"), "%(title)s.%(ext)s"
-        )
-        output_dir = snapshot["output_dir"]
-        Path(output_dir).mkdir(parents=True, exist_ok=True)
-        opts["outtmpl"] = str(Path(output_dir) / template)
-
-        speed_kbps = int(self.settings.get("speed_limit_kbps", 0) or 0)
-        if speed_kbps > 0:
-            opts["ratelimit"] = speed_kbps * 1024
-
-        mode = snapshot["mode"]
-        quality = snapshot["quality"]
-        audio_format = snapshot["audio_format"]
-        prefer_h264 = bool(self.settings.get("prefer_h264", False))
-
-        postprocessors: list[dict[str, Any]] = []
-
-        if mode == "audio":
-            opts["format"] = "ba/b"
-            postprocessors.append(
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": audio_format,
-                    "preferredquality": "320" if audio_format == "mp3" else "0",
-                }
-            )
-            if snapshot["embed_metadata"]:
-                postprocessors.append({"key": "FFmpegMetadata"})
-            if snapshot["embed_thumbnail"] and audio_format in {"mp3", "m4a", "flac"}:
-                opts["writethumbnail"] = True
-                postprocessors.append({"key": "EmbedThumbnail"})
-        elif mode == "video_only":
-            if quality == "best":
-                opts["format"] = "bv*[ext=mp4]/bv*" if prefer_h264 else "bv*"
-            else:
-                opts["format"] = f"bv*[height<={quality}]/bv*"
-            opts["merge_output_format"] = "mp4"
-        else:
-            # video_audio
-            if quality == "best":
-                opts["format"] = "bv*+ba/b"
-            else:
-                if prefer_h264 and int(quality) <= 1080:
-                    opts["format"] = (
-                        f"bv*[height<={quality}][vcodec^=avc1]+ba[ext=m4a]/"
-                        f"bv*[height<={quality}]+ba/b[height<={quality}]/bv*+ba/b"
-                    )
-                else:
-                    opts["format"] = f"bv*[height<={quality}]+ba/b[height<={quality}]/bv*+ba/b"
-            opts["merge_output_format"] = "mp4"
-            if snapshot["embed_metadata"]:
-                postprocessors.append({"key": "FFmpegMetadata"})
-            if snapshot["embed_thumbnail"]:
-                opts["writethumbnail"] = True
-                postprocessors.append({"key": "EmbedThumbnail"})
-
-        if snapshot.get("download_subtitles"):
-            opts["writesubtitles"] = True
-            opts["writeautomaticsub"] = True
-            langs = [
-                lang.strip()
-                for lang in str(self.settings.get("subtitles_lang", "en")).split(",")
-                if lang.strip()
-            ]
-            opts["subtitleslangs"] = langs or ["en"]
-            if mode == "video_audio":
-                postprocessors.append({"key": "FFmpegEmbedSubtitle"})
-
-        if snapshot.get("clip_start_sec") is not None or snapshot.get("clip_end_sec") is not None:
-            start_s = float(snapshot.get("clip_start_sec") or 0.0)
-            end_s = (
-                float(snapshot["clip_end_sec"])
-                if snapshot.get("clip_end_sec") is not None
-                else float("inf")
-            )
-            opts["download_ranges"] = yt_dlp.utils.download_range_func(None, [(start_s, end_s)])
-            opts["force_keyframes_at_cuts"] = True
-
-        if postprocessors:
-            opts["postprocessors"] = postprocessors
-
-        final_filepath: list[str] = []
-
-        def progress_hook(d: dict[str, Any]) -> None:
+        def on_ffmpeg_progress(
+            out_sec: float | None,
+            total_size: int,
+            speed_mult: float | None,
+            raw_speed: str,
+        ) -> None:
             if cancel_flag and cancel_flag.is_set():
-                raise DownloadCancelled("Download cancelled by user")
-
-            status = d.get("status")
+                ctx.abort_async()
+                return
             with self._lock:
                 cur = self.jobs.get(job_id)
-                if not cur:
+                if not cur or cur.get("status") != "downloading":
                     return
-                if status == "downloading":
-                    total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-                    downloaded = d.get("downloaded_bytes") or 0
-                    pct = (downloaded / total * 100.0) if total > 0 else 0.0
-                    pct = max(0.0, min(99.5, pct))
-                    speed = d.get("speed")
-                    eta = d.get("eta")
-
-                    cur["status"] = "downloading"
-                    cur["progress"] = round(pct, 1)
-                    cur["speed_text"] = f"{_format_bytes(speed)}/s" if speed else ""
-                    cur["eta_text"] = _format_duration(eta) if eta is not None else ""
-                    if total:
-                        cur["size_text"] = f"{_format_bytes(downloaded)} / {_format_bytes(total)}"
-                    elif downloaded:
-                        cur["size_text"] = _format_bytes(downloaded)
-                    cur["status_text"] = (
-                        f"Downloading… {cur['progress']:.0f}%"
-                        if total
-                        else f"Downloading… {cur['size_text']}"
-                    )
-                elif status == "finished":
-                    cur["status"] = "processing"
-                    cur["progress"] = 99.0
-                    cur["speed_text"] = ""
+                if cancel_flag and cancel_flag.is_set():
+                    return
+                target_dur = ctx.target_duration_sec
+                pct = 0.0
+                if target_dur and target_dur > 0 and out_sec is not None:
+                    pct = max(0.0, min(99.5, (out_sec / target_dur) * 100.0))
+                cur["progress"] = round(pct, 1)
+                if total_size > 0:
+                    cur["size_text"] = _format_bytes(total_size)
+                cur["speed_text"] = raw_speed if speed_mult else ""
+                if (
+                    target_dur
+                    and target_dur > 0
+                    and out_sec is not None
+                    and speed_mult
+                    and out_sec < target_dur
+                ):
+                    rem_sec = max(0.0, (target_dur - out_sec) / speed_mult)
+                    cur["eta_text"] = _format_duration(rem_sec)
+                else:
                     cur["eta_text"] = ""
-                    cur["status_text"] = "Processing with FFmpeg…"
-                    if d.get("filename"):
-                        final_filepath.append(d["filename"])
-
+                prefix = "Downloading clip" if ctx.clip_mode else "Downloading"
+                if pct > 0:
+                    display_pct = min(99, int(round(cur["progress"])))
+                    cur["status_text"] = f"{prefix}… {display_pct}%"
+                elif cur["size_text"]:
+                    cur["status_text"] = f"{prefix}… {cur['size_text']}"
+                else:
+                    cur["status_text"] = f"{prefix}…"
+                self._bump_seq(cur)
             self._emit_job(job_id, throttle=True)
 
-        def postprocessor_hook(d: dict[str, Any]) -> None:
-            if cancel_flag and cancel_flag.is_set():
-                raise DownloadCancelled("Download cancelled by user")
-            if d.get("status") == "finished":
-                info_dict = d.get("info_dict") or {}
-                fp = info_dict.get("filepath") or info_dict.get("_filename")
-                if fp:
-                    final_filepath.append(fp)
+        ctx = _JobExecutionContext(
+            job_id=job_id,
+            cancel_flag=cancel_flag or threading.Event(),
+            clip_mode=has_clip,
+            target_duration_sec=initial_clip_target,
+            progress_cb=on_ffmpeg_progress,
+        )
+        with self._lock:
+            self._job_contexts[job_id] = ctx
 
-        opts["progress_hooks"] = [progress_hook]
-        opts["postprocessor_hooks"] = [postprocessor_hook]
+        logger = YtDlpSilentLogger()
+        final_filepath: list[str] = []
 
+        _ACTIVE_JOB_CTX.ctx = ctx
         try:
+            opts = self._base_ydl_opts()
+            opts["logger"] = logger
+            opts["noplaylist"] = True
+
+            template = FILENAME_TEMPLATES.get(
+                self.settings.get("filename_style", "clean"), "%(title)s.%(ext)s"
+            )
+            output_dir = snapshot["output_dir"]
+            Path(output_dir).mkdir(parents=True, exist_ok=True)
+            opts["outtmpl"] = str(Path(output_dir) / template)
+
+            speed_kbps = int(self.settings.get("speed_limit_kbps", 0) or 0)
+            if speed_kbps > 0:
+                opts["ratelimit"] = speed_kbps * 1024
+
+            mode = snapshot["mode"]
+            quality = str(snapshot["quality"])
+            audio_format = snapshot["audio_format"]
+            prefer_h264 = bool(self.settings.get("prefer_h264", False))
+
+            postprocessors: list[dict[str, Any]] = []
+
+            if mode == "audio":
+                opts["format"] = "ba/b"
+                postprocessors.append(
+                    {
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": audio_format,
+                        "preferredquality": "320" if audio_format == "mp3" else "0",
+                    }
+                )
+                if snapshot["embed_metadata"]:
+                    postprocessors.append({"key": "FFmpegMetadata"})
+                if snapshot["embed_thumbnail"] and audio_format in {"mp3", "m4a", "flac"}:
+                    opts["writethumbnail"] = True
+                    postprocessors.append({"key": "EmbedThumbnail"})
+            elif mode == "video_only":
+                if quality == "best" or not quality.isdigit():
+                    opts["format"] = "bv*[ext=mp4]/bv*" if prefer_h264 else "bv*"
+                else:
+                    opts["format"] = f"bv*[height<={quality}]/bv*"
+                opts["merge_output_format"] = "mp4"
+            else:
+                # video_audio: prefer MP4-compatible AAC (m4a) so stream-copy clipping and MP4
+                # muxing avoid stalling on mixed HLS video + WebM Opus audio.
+                if quality == "best" or not quality.isdigit():
+                    opts["format"] = (
+                        "bv*[vcodec^=avc1]+ba[ext=m4a]/bv*+ba[ext=m4a]/bv*+ba/b"
+                        if prefer_h264
+                        else "bv*+ba[ext=m4a]/bv*+ba/b"
+                    )
+                else:
+                    if prefer_h264 and int(quality) <= 1080:
+                        opts["format"] = (
+                            f"bv*[height<={quality}][vcodec^=avc1]+ba[ext=m4a]/"
+                            f"bv*[height<={quality}]+ba[ext=m4a]/"
+                            f"bv*[height<={quality}]+ba/b[height<={quality}]/bv*+ba/b"
+                        )
+                    else:
+                        opts["format"] = (
+                            f"bv*[height<={quality}]+ba[ext=m4a]/"
+                            f"bv*[height<={quality}]+ba/b[height<={quality}]/bv*+ba/b"
+                        )
+                opts["merge_output_format"] = "mp4"
+                if snapshot["embed_metadata"]:
+                    postprocessors.append({"key": "FFmpegMetadata"})
+                if snapshot["embed_thumbnail"]:
+                    opts["writethumbnail"] = True
+                    postprocessors.append({"key": "EmbedThumbnail"})
+
+            if snapshot.get("download_subtitles"):
+                opts["writesubtitles"] = True
+                opts["writeautomaticsub"] = True
+                langs = [
+                    lang.strip()
+                    for lang in str(self.settings.get("subtitles_lang", "en")).split(",")
+                    if lang.strip()
+                ]
+                opts["subtitleslangs"] = langs or ["en"]
+                if mode == "video_audio":
+                    postprocessors.append({"key": "FFmpegEmbedSubtitle"})
+
+            if has_clip:
+                start_s = float(snapshot.get("clip_start_sec") or 0.0)
+                clip_end_sec = snapshot.get("clip_end_sec")
+                end_s = float(clip_end_sec) if clip_end_sec is not None else float("inf")
+                base_range_fn = yt_dlp.utils.download_range_func(None, [(start_s, end_s)])
+
+                def range_fn(info_dict: dict[str, Any], ydl_inst: Any) -> Any:
+                    total_dur = info_dict.get("duration")
+                    if total_dur is not None and float(total_dur) > 0:
+                        dur_f = float(total_dur)
+                        if start_s >= dur_f:
+                            raise ValueError(
+                                f"Clip start time ({_format_duration(start_s)}) exceeds video duration ({_format_duration(dur_f)})."
+                            )
+                        effective_end = min(end_s, dur_f) if clip_end_sec is not None else dur_f
+                        ctx.target_duration_sec = max(0.5, effective_end - start_s)
+                    elif ctx.target_duration_sec is None and clip_end_sec is not None:
+                        ctx.target_duration_sec = max(0.5, float(clip_end_sec) - start_s)
+                    return base_range_fn(info_dict, ydl_inst)
+
+                # Omit force_keyframes_at_cuts so ffmpeg uses fast -c copy instead of
+                # slow multi-minute full CPU re-encoding on long videos.
+                opts["download_ranges"] = range_fn
+
+            if postprocessors:
+                opts["postprocessors"] = postprocessors
+
+            def progress_hook(d: dict[str, Any]) -> None:
+                if cancel_flag and cancel_flag.is_set():
+                    raise DownloadCancelled("Download cancelled by user")
+
+                if d.get("tmpfilename"):
+                    ctx.add_temp_file(d["tmpfilename"])
+
+                status = d.get("status")
+                force_emit = False
+                with self._lock:
+                    cur = self.jobs.get(job_id)
+                    if not cur:
+                        return
+                    if status == "downloading":
+                        total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                        downloaded = d.get("downloaded_bytes") or 0
+                        pct = (downloaded / total * 100.0) if total > 0 else 0.0
+                        pct = max(0.0, min(99.5, pct))
+                        speed = d.get("speed")
+                        eta = d.get("eta")
+
+                        cur["status"] = "downloading"
+                        cur["progress"] = round(pct, 1)
+                        cur["speed_text"] = f"{_format_bytes(speed)}/s" if speed else ""
+                        cur["eta_text"] = _format_duration(eta) if eta is not None else ""
+                        if total:
+                            cur["size_text"] = f"{_format_bytes(downloaded)} / {_format_bytes(total)}"
+                        elif downloaded:
+                            cur["size_text"] = _format_bytes(downloaded)
+                        display_pct = min(99, int(round(cur["progress"])))
+                        cur["status_text"] = (
+                            f"Downloading… {display_pct}%"
+                            if total
+                            else f"Downloading… {cur['size_text']}"
+                        )
+                        self._bump_seq(cur)
+                    elif status == "finished":
+                        cur["status"] = "processing"
+                        cur["progress"] = 99.0
+                        cur["speed_text"] = ""
+                        cur["eta_text"] = ""
+                        cur["status_text"] = "Processing with FFmpeg…"
+                        self._bump_seq(cur)
+                        force_emit = True
+                        if d.get("filename"):
+                            final_filepath.append(d["filename"])
+
+                self._emit_job(job_id, throttle=not force_emit)
+
+            def postprocessor_hook(d: dict[str, Any]) -> None:
+                if cancel_flag and cancel_flag.is_set():
+                    raise DownloadCancelled("Download cancelled by user")
+                if d.get("status") == "finished":
+                    info_dict = d.get("info_dict") or {}
+                    fp = info_dict.get("filepath") or info_dict.get("_filename")
+                    if fp:
+                        final_filepath.append(fp)
+
+            opts["progress_hooks"] = [progress_hook]
+            opts["postprocessor_hooks"] = [postprocessor_hook]
+
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(snapshot["url"], download=True)
-                if info:
-                    with self._lock:
-                        cur = self.jobs.get(job_id)
-                        if cur:
-                            if info.get("title"):
-                                cur["title"] = _clean_title(info["title"], cur["title"])
-                            if info.get("uploader") or info.get("channel"):
-                                cur["uploader"] = info.get("uploader") or info.get("channel") or ""
-                            if info.get("thumbnail"):
-                                cur["thumbnail"] = info["thumbnail"]
-                            if info.get("duration") and not cur.get("duration_string"):
-                                cur["duration_string"] = _format_duration(info.get("duration"))
-                    req_dls = info.get("requested_downloads") or []
-                    if req_dls and req_dls[0].get("filepath"):
-                        final_filepath.append(req_dls[0]["filepath"])
-                    elif info.get("_filename"):
-                        final_filepath.append(info["_filename"])
+                if not info:
+                    raise ValueError("Could not retrieve downloadable media for that link.")
+                with self._lock:
+                    cur = self.jobs.get(job_id)
+                    if cur:
+                        if info.get("title"):
+                            cur["title"] = _clean_title(info["title"], cur["title"])
+                        if info.get("uploader") or info.get("channel"):
+                            cur["uploader"] = info.get("uploader") or info.get("channel") or ""
+                        if info.get("thumbnail"):
+                            cur["thumbnail"] = info["thumbnail"]
+                        if info.get("duration") and not cur.get("duration_string"):
+                            cur["duration_string"] = _format_duration(info.get("duration"))
+                req_dls = info.get("requested_downloads") or []
+                if req_dls and req_dls[0].get("filepath"):
+                    final_filepath.append(req_dls[0]["filepath"])
+                elif info.get("_filename"):
+                    final_filepath.append(info["_filename"])
 
             resolved_final = ""
             for candidate in reversed(final_filepath):
@@ -942,6 +1474,9 @@ class DownloadManager:
                     break
             if not resolved_final and final_filepath:
                 resolved_final = str(Path(final_filepath[-1]).resolve())
+
+            if cancel_flag and cancel_flag.is_set():
+                raise DownloadCancelled("Download cancelled by user")
 
             with self._lock:
                 cur = self.jobs.get(job_id)
@@ -956,8 +1491,10 @@ class DownloadManager:
                         if cur["title"] == cur["url"] or not re.sub(r"[\s\u2800\u200b-\u200f\ufeff]+", "", cur["title"]):
                             cur["title"] = _clean_title(Path(resolved_final).stem, "Untitled media")
                     cur["status_text"] = "Completed"
+                    self._bump_seq(cur)
 
         except DownloadCancelled:
+            ctx.cleanup_temp_files()
             with self._lock:
                 cur = self.jobs.get(job_id)
                 if cur:
@@ -965,12 +1502,19 @@ class DownloadManager:
                     cur["speed_text"] = ""
                     cur["eta_text"] = ""
                     cur["status_text"] = "Cancelled"
+                    self._bump_seq(cur)
         except Exception as exc:
             raw_err = str(exc) or (logger.errors[-1] if logger.errors else "Unknown error")
+            err_tail = ctx.error_tail()
+            if err_tail and "exited with code" in raw_err.lower():
+                raw_err = f"{raw_err}\n{err_tail}"
+            is_cancelled = bool(cancel_flag and cancel_flag.is_set())
+            if is_cancelled:
+                ctx.cleanup_temp_files()
             with self._lock:
                 cur = self.jobs.get(job_id)
                 if cur:
-                    if cancel_flag and cancel_flag.is_set():
+                    if is_cancelled:
                         cur["status"] = "cancelled"
                         cur["status_text"] = "Cancelled"
                     else:
@@ -980,6 +1524,14 @@ class DownloadManager:
                         cur["raw_error"] = raw_err
                     cur["speed_text"] = ""
                     cur["eta_text"] = ""
+                    self._bump_seq(cur)
+        finally:
+            _ACTIVE_JOB_CTX.ctx = None
+            ctx.terminate_all()
+            with self._lock:
+                if self._job_contexts.get(job_id) is ctx:
+                    self._job_contexts.pop(job_id, None)
+                self._last_sse_emit.pop(job_id, None)
 
         self._save_history()
         self._emit_job(job_id)
@@ -988,20 +1540,28 @@ class DownloadManager:
 def _pick_folder_native(initial_dir: str) -> str | None:
     """Launch an isolated subprocess for tkinter folder selection on Windows."""
     creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    if IS_FROZEN:
-        cmd = [sys.executable, "--pick-folder", initial_dir]
-    else:
-        exe = shutil.which("pythonw") or sys.executable
-        cmd = [exe, str(Path(__file__).resolve()), "--pick-folder", initial_dir]
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        creationflags=creation_flags,
-        timeout=120,
-    )
-    selected = (proc.stdout or "").strip()
-    return selected or None
+    fd, out_file = tempfile.mkstemp(prefix="tapebox-pick-", suffix=".txt")
+    os.close(fd)
+    try:
+        if IS_FROZEN:
+            cmd = [sys.executable, "--pick-folder", initial_dir, out_file]
+        else:
+            exe = shutil.which("pythonw") or sys.executable
+            cmd = [exe, str(Path(__file__).resolve()), "--pick-folder", initial_dir, out_file]
+        subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            creationflags=creation_flags,
+            timeout=120,
+        )
+        selected = Path(out_file).read_text(encoding="utf-8").strip()
+        return selected or None
+    finally:
+        try:
+            Path(out_file).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _open_in_explorer(target_path: str) -> None:
@@ -1052,15 +1612,18 @@ def make_handler(
 
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0") or "0")
-            if length <= 0 or length > 2_000_000:
+            if length <= 0:
                 return {}
+            if length > 2_000_000:
+                raise ValueError("Request payload is too large.")
             raw = self.rfile.read(length)
             data = json.loads(raw.decode("utf-8"))
             return data if isinstance(data, dict) else {}
 
         def _serve_static(self, rel_path: str) -> None:
+            static_root = STATIC_DIR.resolve()
             target = (STATIC_DIR / rel_path.lstrip("/")).resolve()
-            if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
+            if not target.is_relative_to(static_root) or not target.is_file():
                 self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
                 return
             mime, _ = mimetypes.guess_type(str(target))
@@ -1144,11 +1707,20 @@ def make_handler(
                 status = HTTPStatus.OK
                 if range_hdr:
                     m_range = re.match(r"bytes=(\d*)-(\d*)", range_hdr)
-                    if m_range:
-                        if m_range.group(1):
-                            start = int(m_range.group(1))
-                        if m_range.group(2):
-                            end = min(end, int(m_range.group(2)))
+                    if m_range and (m_range.group(1) or m_range.group(2)):
+                        if not m_range.group(1) and m_range.group(2):
+                            suffix_len = int(m_range.group(2))
+                            if suffix_len <= 0:
+                                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                                self.send_header("Content-Range", f"bytes */{file_size}")
+                                self.end_headers()
+                                return
+                            start = max(0, file_size - suffix_len)
+                        else:
+                            if m_range.group(1):
+                                start = int(m_range.group(1))
+                            if m_range.group(2):
+                                end = min(end, int(m_range.group(2)))
                         if start > end or start >= file_size:
                             self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
                             self.send_header("Content-Range", f"bytes */{file_size}")
@@ -1193,6 +1765,9 @@ def make_handler(
                     while True:
                         try:
                             msg = sub.get(timeout=15)
+                            if msg is None:
+                                # Evicted because subscriber queue filled; close so client resyncs.
+                                break
                             frame = f"data: {msg}\n\n".encode("utf-8")
                             self.wfile.write(frame)
                             self.wfile.flush()
@@ -1358,8 +1933,13 @@ def make_handler(
                         return
 
                     creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                    py_exe = sys.executable
+                    if os.name == "nt" and Path(py_exe).name.lower() == "pythonw.exe":
+                        sibling = Path(py_exe).with_name("python.exe")
+                        if sibling.is_file():
+                            py_exe = str(sibling)
                     proc = subprocess.run(
-                        [sys.executable, "-m", "pip", "install", "-U", "yt-dlp"],
+                        [py_exe, "-m", "pip", "install", "-U", "yt-dlp"],
                         capture_output=True,
                         text=True,
                         creationflags=creation_flags,
@@ -1469,6 +2049,16 @@ def _pick_free_port(preferred: int = DEFAULT_PORT) -> int:
         return int(s.getsockname()[1])
 
 
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that suppresses expected client-disconnect tracebacks."""
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def main() -> None:
     if "--pick-folder" in sys.argv:
         import tkinter as tk
@@ -1476,12 +2066,16 @@ def main() -> None:
 
         idx = sys.argv.index("--pick-folder")
         initial_dir = sys.argv[idx + 1] if idx + 1 < len(sys.argv) else str(Path.home() / "Downloads")
+        out_file = sys.argv[idx + 2] if idx + 2 < len(sys.argv) else None
         root = tk.Tk()
         root.withdraw()
         root.attributes("-topmost", True)
-        chosen = filedialog.askdirectory(initialdir=initial_dir, title="Choose Download Folder")
-        sys.stdout.write((chosen or "") + "\n")
-        sys.stdout.flush()
+        chosen = filedialog.askdirectory(initialdir=initial_dir, title="Choose Download Folder") or ""
+        if out_file:
+            Path(out_file).write_text(chosen, encoding="utf-8")
+        elif sys.stdout is not None:
+            sys.stdout.write(chosen + "\n")
+            sys.stdout.flush()
         root.destroy()
         return
 
@@ -1505,11 +2099,12 @@ def main() -> None:
 
     def shutdown_cb() -> None:
         time.sleep(0.15)
+        manager.shutdown_all()
         if server_holder:
             server_holder[0].shutdown()
 
     handler_cls = make_handler(manager, bus, shutdown_cb)
-    server = ThreadingHTTPServer(("127.0.0.1", port), handler_cls)
+    server = _QuietThreadingHTTPServer(("127.0.0.1", port), handler_cls)
     server.daemon_threads = True
     server_holder.append(server)
 
@@ -1527,11 +2122,14 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        manager.shutdown_all()
         server.server_close()
         try:
             if RUNTIME_FILE.exists():
-                RUNTIME_FILE.unlink()
-        except OSError:
+                info = json.loads(RUNTIME_FILE.read_text(encoding="utf-8"))
+                if int(info.get("pid", 0)) == os.getpid():
+                    RUNTIME_FILE.unlink()
+        except Exception:
             pass
 
 

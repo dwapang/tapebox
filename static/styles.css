@@ -940,14 +940,14 @@ progress::-webkit-progress-value {
   background: var(--progress-bar-fill, var(--accent));
   border-radius: var(--progress-bar-radius);
   transition: inline-size 220ms var(--ease);
-  animation: var(--progress-bar-animation, revert-rule);
+  animation: var(--progress-bar-animation, none);
 }
 
 progress::-moz-progress-bar {
   background: var(--progress-bar-fill, var(--accent));
   border-radius: var(--progress-bar-radius);
   transition: inline-size 220ms var(--ease);
-  animation: var(--progress-bar-animation, revert-rule);
+  animation: var(--progress-bar-animation, none);
 }
 
 progress:indeterminate {

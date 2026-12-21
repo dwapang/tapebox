@@ -32,6 +32,11 @@ if (-not (Test-Path $FfmpegExe)) {
     if ($cmd) { $FfmpegExe = $cmd.Source }
 }
 
+if (-not (Test-Path $FfprobeExe)) {
+    $cmdProbe = Get-Command ffprobe -ErrorAction SilentlyContinue
+    if ($cmdProbe) { $FfprobeExe = $cmdProbe.Source }
+}
+
 $BinDest = Join-Path $Root "dist\Tapebox\bin"
 New-Item -ItemType Directory -Force -Path $BinDest | Out-Null
 
@@ -54,7 +59,7 @@ if (Get-Command 7z -ErrorAction SilentlyContinue) {
     & 7z a -tzip -mx=7 $ZipOut "Tapebox" | Out-Null
     Pop-Location
 } else {
-    Compress-Archive -Path (Join-Path $Root "dist\Tapebox\*") -DestinationPath $ZipOut -CompressionLevel Optimal
+    Compress-Archive -Path (Join-Path $Root "dist\Tapebox") -DestinationPath $ZipOut -CompressionLevel Optimal
 }
 
 Write-Host "Compiling Windows installer with Inno Setup..."

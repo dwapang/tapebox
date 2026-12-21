@@ -7,6 +7,10 @@ const state = {
   searchQuery: "",
   urlTouched: false,
   eventSource: null,
+  reconnectTimer: null,
+  isShuttingDown: false,
+  inspectSeq: 0,
+  ytSearchSeq: 0,
   playerJob: null,
   ytPlayerItem: null,
   dragDepth: 0,
@@ -404,6 +408,20 @@ els.mobileMenuBtn.addEventListener("click", () => {
   els.mobileMenuBtn.setAttribute("aria-expanded", String(next));
 });
 
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && els.appShell.classList.contains("is-nav-open")) {
+    closeMobileNav();
+  }
+});
+
+document.addEventListener("click", (e) => {
+  if (!els.appShell.classList.contains("is-nav-open")) return;
+  const sidebar = els.appShell.querySelector(".sidebar");
+  if (sidebar && !sidebar.contains(e.target) && !els.mobileMenuBtn.contains(e.target)) {
+    closeMobileNav();
+  }
+});
+
 for (const btn of els.navItems) {
   btn.addEventListener("click", () => {
     switchView(btn.dataset.nav, btn.dataset.filter || null);
@@ -478,7 +496,11 @@ function setInputMode(mode) {
   els.inspectForm.hidden = !isSingle;
   els.batchForm.hidden = isSingle;
   if (!isSingle) {
+    state.inspectSeq += 1;
+    els.fetchBtn.disabled = false;
+    els.inspectLoading.hidden = true;
     els.previewSection.hidden = true;
+    state.currentInspect = null;
     els.batchUrls.focus();
   } else {
     els.videoUrl.focus();
@@ -537,6 +559,9 @@ els.videoUrl.addEventListener("paste", () => {
 });
 
 els.clearUrlBtn.addEventListener("click", () => {
+  state.inspectSeq += 1;
+  els.fetchBtn.disabled = false;
+  els.inspectLoading.hidden = true;
   els.videoUrl.value = "";
   state.urlTouched = false;
   setUrlError("");
@@ -547,6 +572,9 @@ els.clearUrlBtn.addEventListener("click", () => {
 });
 
 els.closePreviewBtn.addEventListener("click", () => {
+  state.inspectSeq += 1;
+  els.fetchBtn.disabled = false;
+  els.inspectLoading.hidden = true;
   els.previewSection.hidden = true;
   state.currentInspect = null;
 });
@@ -649,6 +677,7 @@ els.inspectForm.addEventListener("submit", async (e) => {
 });
 
 async function inspectUrl(url, includePlaylist) {
+  const seq = ++state.inspectSeq;
   els.fetchBtn.disabled = true;
   els.inspectLoading.hidden = false;
   els.inspectLoadingText.textContent = includePlaylist
@@ -660,21 +689,31 @@ async function inspectUrl(url, includePlaylist) {
       method: "POST",
       body: JSON.stringify({ url, include_playlist: includePlaylist }),
     });
+    if (seq !== state.inspectSeq) return;
     state.currentInspect = info;
     renderPreview(info);
   } catch (err) {
+    if (seq !== state.inspectSeq) return;
     setUrlError(err.message);
     els.previewSection.hidden = true;
     state.currentInspect = null;
   } finally {
-    els.fetchBtn.disabled = false;
-    els.inspectLoading.hidden = true;
+    if (seq === state.inspectSeq) {
+      els.fetchBtn.disabled = false;
+      els.inspectLoading.hidden = true;
+    }
   }
 }
 
 els.loadPlaylistBtn.addEventListener("click", () => {
   const url = els.videoUrl.value.trim();
   if (url) inspectUrl(url, true);
+});
+
+els.previewThumb.addEventListener("error", () => {
+  if (!els.previewThumb.getAttribute("src")?.endsWith("/favicon.svg")) {
+    els.previewThumb.src = "/favicon.svg";
+  }
 });
 
 function renderPreview(info) {
@@ -891,7 +930,11 @@ els.downloadOptionsForm.addEventListener("submit", async (e) => {
   } catch (err) {
     showToast(err.message, "error");
   } finally {
-    els.startDownloadBtn.disabled = false;
+    if (state.currentInspect?.is_playlist && !els.playlistPanel.hidden) {
+      updatePlaylistSelectionLabel();
+    } else {
+      els.startDownloadBtn.disabled = false;
+    }
   }
 });
 
@@ -904,6 +947,7 @@ els.batchForm.addEventListener("submit", async (e) => {
     .filter(Boolean);
 
   const valid = lines.filter(isValidHttpUrl);
+  const skipped = lines.length - valid.length;
   if (valid.length === 0) {
     els.batchError.textContent = "Paste at least one valid link starting with https:// or http://";
     els.batchError.hidden = false;
@@ -931,7 +975,8 @@ els.batchForm.addEventListener("submit", async (e) => {
       }),
     });
     els.batchUrls.value = "";
-    showToast(`Queued ${res.jobs.length} downloads`, "success");
+    const skipNote = skipped > 0 ? ` (${skipped} invalid link${skipped === 1 ? "" : "s"} skipped)` : "";
+    showToast(`Queued ${res.jobs.length} download${res.jobs.length === 1 ? "" : "s"}${skipNote}`, "success");
   } catch (err) {
     showToast(err.message, "error");
   } finally {
@@ -1096,6 +1141,13 @@ function createJobElement(job) {
   img.className = "job-thumb";
   img.alt = "";
   img.src = job.thumbnail || "/favicon.svg";
+  img.addEventListener("error", () => {
+    const failed = img.getAttribute("src") || "";
+    if (!failed.endsWith("/favicon.svg")) {
+      img.dataset.failedSrc = failed;
+      img.src = "/favicon.svg";
+    }
+  });
 
   const main = document.createElement("div");
   main.className = "job-main";
@@ -1158,8 +1210,10 @@ function createJobElement(job) {
 function patchJobElement(li, job) {
   const displayTitle = cleanDisplayTitle(job.title, cleanDisplayTitle(job.url, "Untitled media"));
   const thumb = li.querySelector(".job-thumb");
-  if (job.thumbnail && thumb.getAttribute("src") !== job.thumbnail) {
-    thumb.src = job.thumbnail;
+  const nextThumb = job.thumbnail || "/favicon.svg";
+  if (thumb.dataset.failedSrc !== nextThumb && thumb.getAttribute("src") !== nextThumb) {
+    thumb.dataset.failedSrc = "";
+    thumb.src = nextThumb;
   }
 
   li.querySelector(".job-title").textContent = displayTitle;
@@ -1226,19 +1280,26 @@ function patchJobElement(li, job) {
       actions.appendChild(cancelBtn);
     } else {
       if (job.status === "completed" && job.filepath) {
+        const jobId = job.id;
         const previewBtn = document.createElement("button");
         previewBtn.type = "button";
         previewBtn.className = "btn btn-secondary btn-sm";
         previewBtn.textContent = "Play";
         previewBtn.setAttribute("aria-label", `Preview ${displayTitle}`);
-        previewBtn.addEventListener("click", () => openInlinePlayer(job));
+        previewBtn.addEventListener("click", () => {
+          const latest = state.jobs.find((j) => j.id === jobId) || job;
+          openInlinePlayer(latest);
+        });
 
         const showBtn = document.createElement("button");
         showBtn.type = "button";
         showBtn.className = "btn btn-secondary btn-sm";
         showBtn.textContent = "Folder";
         showBtn.setAttribute("aria-label", `Show ${displayTitle} in folder`);
-        showBtn.addEventListener("click", () => openFolder(job.filepath));
+        showBtn.addEventListener("click", () => {
+          const latest = state.jobs.find((j) => j.id === jobId) || job;
+          openFolder(latest.filepath);
+        });
 
         actions.append(previewBtn, showBtn);
       }
@@ -1266,6 +1327,11 @@ function patchJobElement(li, job) {
 function upsertJob(job, announceTerminal = false) {
   const idx = state.jobs.findIndex((j) => j.id === job.id);
   const prevStatus = idx >= 0 ? state.jobs[idx].status : null;
+  const prevSeq = idx >= 0 ? Number(state.jobs[idx].seq || 0) : -1;
+  const nextSeq = Number(job.seq || 0);
+  if (idx >= 0 && nextSeq < prevSeq) {
+    return;
+  }
   const isNew = idx < 0;
   if (idx >= 0) {
     state.jobs[idx] = job;
@@ -1354,7 +1420,8 @@ els.playerExternalBtn.addEventListener("click", () => {
 /* Job Actions */
 async function cancelJob(id) {
   try {
-    await api(`/api/jobs/${id}/cancel`, { method: "POST", body: "{}" });
+    const res = await api(`/api/jobs/${id}/cancel`, { method: "POST", body: "{}" });
+    if (res.job) upsertJob(res.job, false);
   } catch (err) {
     showToast(err.message, "error");
   }
@@ -1362,7 +1429,8 @@ async function cancelJob(id) {
 
 async function retryJob(id) {
   try {
-    await api(`/api/jobs/${id}/retry`, { method: "POST", body: "{}" });
+    const res = await api(`/api/jobs/${id}/retry`, { method: "POST", body: "{}" });
+    if (res.job) upsertJob(res.job, false);
   } catch (err) {
     showToast(err.message, "error");
   }
@@ -1478,6 +1546,7 @@ async function runYouTubeSearch(query, limit = 12, { append = false } = {}) {
   }
   if (append && (state.ytLoadingMore || !state.ytHasMore)) return;
 
+  const seq = ++state.ytSearchSeq;
   setSearchError("");
   state.ytQuery = clean;
   state.ytLimit = limit;
@@ -1487,6 +1556,7 @@ async function runYouTubeSearch(query, limit = 12, { append = false } = {}) {
     els.ytMoreLoading.hidden = false;
     els.ytEndNote.hidden = true;
   } else {
+    state.ytLoadingMore = false;
     state.ytSeenIds.clear();
     state.ytResults = [];
     state.ytHasMore = false;
@@ -1496,12 +1566,14 @@ async function runYouTubeSearch(query, limit = 12, { append = false } = {}) {
     els.ytEndNote.hidden = true;
   }
 
+  let succeeded = false;
   try {
     const data = await api("/api/search", {
       method: "POST",
       body: JSON.stringify({ query: clean, limit }),
     });
-    if (state.ytQuery !== clean) return;
+    if (seq !== state.ytSearchSeq) return;
+    succeeded = true;
     const fetched = data.results || [];
     const newlyAdded = [];
     for (const item of fetched) {
@@ -1521,6 +1593,7 @@ async function runYouTubeSearch(query, limit = 12, { append = false } = {}) {
       renderSearchResults();
     }
   } catch (err) {
+    if (seq !== state.ytSearchSeq) return;
     if (!append) {
       setSearchError(err.message);
     } else {
@@ -1528,14 +1601,15 @@ async function runYouTubeSearch(query, limit = 12, { append = false } = {}) {
       state.ytHasMore = false;
     }
   } finally {
+    if (seq !== state.ytSearchSeq) return;
     if (append) {
       state.ytLoadingMore = false;
       els.ytMoreLoading.hidden = true;
-      els.ytEndNote.hidden = state.ytHasMore || state.ytResults.length === 0;
+      els.ytEndNote.hidden = !succeeded || state.ytHasMore || state.ytResults.length === 0;
     } else {
       els.ytSearchBtn.disabled = false;
       els.ytSearchLoading.hidden = true;
-      els.ytEndNote.hidden = state.ytHasMore || state.ytResults.length === 0;
+      els.ytEndNote.hidden = !succeeded || state.ytHasMore || state.ytResults.length === 0;
     }
   }
 }
@@ -1746,16 +1820,27 @@ function extractYouTubeId(item) {
   if (item.id && /^[a-zA-Z0-9_-]{11}$/.test(item.id)) return item.id;
   try {
     const u = new URL(item.url);
-    return u.searchParams.get("v") || "";
+    const v = u.searchParams.get("v");
+    if (v && /^[a-zA-Z0-9_-]{11}$/.test(v)) return v;
+    if (u.hostname === "youtu.be") {
+      const slug = u.pathname.split("/").filter(Boolean)[0] || "";
+      if (/^[a-zA-Z0-9_-]{11}$/.test(slug)) return slug;
+    }
+    const m = u.pathname.match(/^\/(?:shorts|embed|live)\/([a-zA-Z0-9_-]{11})/);
+    if (m) return m[1];
+    return "";
   } catch {
     return "";
   }
 }
 
 function openYouTubePlayer(item) {
+  const safeUrl = isValidHttpUrl(item.url) ? item.url : "";
   const videoId = extractYouTubeId(item);
   if (!videoId) {
-    window.open(item.url, "_blank", "noopener,noreferrer");
+    if (safeUrl) {
+      window.open(safeUrl, "_blank", "noopener,noreferrer");
+    }
     return;
   }
   state.ytPlayerItem = item;
@@ -1763,7 +1848,7 @@ function openYouTubePlayer(item) {
   els.ytPlayerMeta.textContent = [item.channel, item.duration_string, item.view_count_text]
     .filter(Boolean)
     .join(" · ");
-  els.ytPlayerOpenLink.href = item.url;
+  els.ytPlayerOpenLink.href = safeUrl || `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
   els.ytPlayerFrame.src = `https://www.youtube.com/embed/${encodeURIComponent(videoId)}?autoplay=1&rel=0`;
   els.ytPlayerDialog.showModal();
 }
@@ -1809,6 +1894,15 @@ async function shutdownServer(force = false) {
       method: "POST",
       body: JSON.stringify({ force }),
     });
+    state.isShuttingDown = true;
+    if (state.reconnectTimer) {
+      window.clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+    }
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
+    }
     const main = document.createElement("main");
     main.className = "stage";
     const panel = document.createElement("section");
@@ -1842,6 +1936,11 @@ els.quitForceBtn.addEventListener("click", () => {
 
 /* SSE Connection */
 function connectEvents() {
+  if (state.isShuttingDown) return;
+  if (state.reconnectTimer) {
+    window.clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+  }
   if (state.eventSource) {
     state.eventSource.close();
   }
@@ -1870,7 +1969,13 @@ function connectEvents() {
 
   es.onerror = () => {
     es.close();
-    window.setTimeout(() => {
+    if (state.eventSource === es) {
+      state.eventSource = null;
+    }
+    if (state.isShuttingDown || state.reconnectTimer) return;
+    state.reconnectTimer = window.setTimeout(() => {
+      state.reconnectTimer = null;
+      if (state.isShuttingDown) return;
       loadJobs().catch(() => {});
       connectEvents();
     }, 2000);

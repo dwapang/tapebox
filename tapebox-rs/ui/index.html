@@ -1,0 +1,730 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const savedTheme = localStorage.getItem("color-scheme");
+      if (savedTheme === "light" || savedTheme === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = savedTheme;
+      }
+    } catch (_) {}
+  </script>
+  <title>Tapebox</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..600;1,9..40,400..600&display=swap">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <a href="#main-stage" class="skip-link visually-hidden">Skip to workspace</a>
+
+  <div class="app-shell">
+    <!-- Left Navigation Rail -->
+    <aside class="sidebar" aria-label="App navigation">
+      <div class="sidebar-top">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2.5" y="5" width="19" height="14" rx="2.5"/>
+              <circle cx="8" cy="11" r="2.1"/>
+              <circle cx="16" cy="11" r="2.1"/>
+              <path d="M10.1 11h3.8"/>
+              <path d="M7 19l1.5-3h7l1.5 3"/>
+              <circle cx="18.8" cy="7.6" r="1.35" fill="var(--accent)" stroke="none"/>
+            </svg>
+          </span>
+          <span class="brand-name">Tapebox</span>
+        </div>
+        <button type="button" id="quit-btn" class="icon-btn btn-danger-subtle" title="Stop Tapebox" aria-label="Stop Tapebox">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
+            <line x1="12" y1="2" x2="12" y2="12"/>
+          </svg>
+        </button>
+      </div>
+
+      <nav class="sidebar-nav" aria-label="Primary">
+        <div class="nav-group">
+          <p class="nav-group-label" id="nav-workspace-label">Workspace</p>
+          <div class="nav-list" role="group" aria-labelledby="nav-workspace-label">
+            <button type="button" class="nav-item is-active" data-nav="downloader" aria-current="page">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 4v11m0 0-4-4m4 4 4-4"/>
+                <path d="M4 19h16"/>
+              </svg>
+              <span class="nav-label">Downloader</span>
+            </button>
+            <button type="button" class="nav-item" data-nav="search">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="7"/>
+                <path d="m20 20-3.5-3.5"/>
+              </svg>
+              <span class="nav-label">Search YouTube</span>
+            </button>
+            <button type="button" class="nav-item" data-nav="transfers" data-filter="all">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 6h16M4 12h16M4 18h10"/>
+              </svg>
+              <span class="nav-label">All transfers</span>
+              <span id="nav-count-all" class="nav-count">0</span>
+            </button>
+            <button type="button" class="nav-item" data-nav="transfers" data-filter="active">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="9"/>
+                <path d="M12 7v5l3 2"/>
+              </svg>
+              <span class="nav-label">Active</span>
+              <span id="nav-count-active" class="nav-count" hidden>0</span>
+            </button>
+            <button type="button" class="nav-item" data-nav="transfers" data-filter="completed">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="9"/>
+                <path d="m8.5 12.5 2.5 2.5 4.5-5"/>
+              </svg>
+              <span class="nav-label">Completed</span>
+              <span id="nav-count-completed" class="nav-count">0</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="nav-group">
+          <p class="nav-group-label" id="nav-prefs-label">Library</p>
+          <div class="nav-list" role="group" aria-labelledby="nav-prefs-label">
+            <button type="button" class="nav-item" data-nav="settings">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="3"/>
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+              </svg>
+              <span class="nav-label">Settings</span>
+            </button>
+            <button type="button" id="open-folder-sidebar-btn" class="nav-item">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+              </svg>
+              <span class="nav-label">Open folder</span>
+            </button>
+          </div>
+        </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="storage-card">
+          <div class="storage-head">
+            <span class="storage-label">Save location</span>
+            <button type="button" id="change-folder-btn" class="btn-link-quiet">Change</button>
+          </div>
+          <span id="current-save-dir" class="storage-path" title=""></span>
+        </div>
+        <div id="engine-status" class="engine-meta" aria-live="polite">
+          <span class="signal-dot" aria-hidden="true"></span>
+          <span id="engine-status-text">Checking engine</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Fluid Workspace -->
+    <div class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" id="mobile-menu-btn" class="icon-btn mobile-only" aria-label="Toggle navigation" aria-expanded="false">
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+              <path d="M4 7h16M4 12h16M4 17h16"/>
+            </svg>
+          </button>
+          <h1 id="topbar-title" class="topbar-title">Downloader</h1>
+        </div>
+        <div class="topbar-right">
+          <div class="mode-switch" id="composer-mode-switch" role="group" aria-label="Link input mode">
+            <button type="button" id="single-mode-btn" class="mode-tab is-active" aria-pressed="true">Single link</button>
+            <button type="button" id="batch-mode-btn" class="mode-tab" aria-pressed="false">Multiple links</button>
+          </div>
+          <button type="button" id="topbar-clear-btn" class="btn btn-ghost btn-sm" hidden>Clear finished</button>
+        </div>
+      </header>
+
+      <main id="main-stage" class="stage" tabindex="-1">
+        <!-- VIEW 1: DOWNLOADER -->
+        <section id="view-downloader" class="stage-view">
+          <!-- Link Composer -->
+          <div class="composer-card panel">
+            <form id="inspect-form" class="composer-form" novalidate>
+              <label for="video-url" class="visually-hidden">Video link or YouTube search</label>
+              <div class="command-bar">
+                <div class="command-input-wrap">
+                  <svg class="command-icon" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+                    <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+                  </svg>
+                  <input
+                    type="text"
+                    id="video-url"
+                    name="video_url"
+                    placeholder="Paste a link or type keywords to search YouTube..."
+                    autocomplete="off"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    enterkeyhint="go"
+                    aria-describedby="url-error"
+                    required
+                  >
+                  <button type="button" id="clear-url-btn" class="input-icon-btn" aria-label="Clear link" hidden>
+                    <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+                      <path d="M18 6 6 18M6 6l12 12"/>
+                    </svg>
+                  </button>
+                </div>
+                <button type="button" id="paste-btn" class="btn btn-secondary">
+                  <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="9" y="9" width="13" height="13" rx="2"/>
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                  </svg>
+                  <span>Paste</span>
+                </button>
+                <button type="submit" id="fetch-btn" class="btn btn-primary">
+                  <span>Load</span>
+                </button>
+              </div>
+
+              <div class="composer-subrow">
+                <div class="quick-presets" aria-label="Instant download shortcuts">
+                  <span class="quick-label">Quick save:</span>
+                  <button type="button" id="quick-mp4-btn" class="chip-btn">Best MP4</button>
+                  <button type="button" id="quick-1080-btn" class="chip-btn">1080p MP4</button>
+                  <button type="button" id="quick-mp3-btn" class="chip-btn">MP3 Audio</button>
+                </div>
+                <span class="shortcut-hint"><kbd>Ctrl</kbd>+<kbd>V</kbd> loads preview</span>
+              </div>
+
+              <p id="url-error" class="field-error" role="alert" hidden></p>
+
+              <div id="inspect-loading" class="loading-bar" hidden>
+                <span id="inspect-loading-text" class="loading-text">Reading stream metadata</span>
+                <progress aria-label="Reading stream metadata"></progress>
+              </div>
+            </form>
+
+            <!-- Batch Mode Form -->
+            <form id="batch-form" class="batch-form" hidden novalidate>
+              <div class="field-group">
+                <label for="batch-urls">Paste multiple links (one per line)</label>
+                <textarea
+                  id="batch-urls"
+                  name="batch_urls"
+                  rows="4"
+                  placeholder="https://youtube.com/watch?v=...&#10;https://vimeo.com/..."
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                  aria-describedby="batch-error"
+                  required
+                ></textarea>
+                <p id="batch-error" class="field-error" role="alert" hidden></p>
+              </div>
+
+              <div class="batch-bar">
+                <div class="batch-controls">
+                  <div class="field-inline">
+                    <label for="batch-mode-select">Format</label>
+                    <select id="batch-mode-select" name="batch_mode">
+                      <option value="video_audio">Video + audio (MP4)</option>
+                      <option value="audio">Audio only</option>
+                      <option value="video_only">Video only</option>
+                    </select>
+                  </div>
+                  <div class="field-inline" id="batch-quality-wrap">
+                    <label for="batch-quality-select">Quality</label>
+                    <select id="batch-quality-select" name="batch_quality">
+                      <option value="best">Best available</option>
+                      <option value="1080">1080p Full HD</option>
+                      <option value="720">720p HD</option>
+                      <option value="480">480p SD</option>
+                    </select>
+                  </div>
+                  <div class="field-inline" id="batch-audio-wrap" hidden>
+                    <label for="batch-audio-select">Audio codec</label>
+                    <select id="batch-audio-select" name="batch_audio">
+                      <option value="mp3">MP3 (320 kbps)</option>
+                      <option value="m4a">M4A (AAC)</option>
+                      <option value="flac">FLAC (Lossless)</option>
+                      <option value="wav">WAV (Uncompressed)</option>
+                    </select>
+                  </div>
+                </div>
+                <button type="submit" id="batch-download-btn" class="btn btn-primary">
+                  <span>Queue all links</span>
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Wide Studio Preview Deck -->
+          <section id="preview-section" class="panel preview-studio" hidden aria-labelledby="preview-heading">
+            <div class="preview-studio-grid">
+              <!-- Left Media Column -->
+              <div class="preview-media-col">
+                <div class="preview-frame-wrap">
+                  <img id="preview-thumb" src="" alt="" class="preview-thumb">
+                  <span id="preview-duration" class="timecode-badge" hidden></span>
+                </div>
+                <div class="preview-info">
+                  <div class="preview-meta-top">
+                    <span id="preview-site" class="mono-meta"></span>
+                    <button type="button" id="load-playlist-btn" class="btn-link" hidden>Load entire playlist</button>
+                  </div>
+                  <h2 id="preview-heading" class="preview-title"></h2>
+                  <p id="preview-uploader" class="preview-uploader"></p>
+                </div>
+              </div>
+
+              <!-- Right Format & Options Column -->
+              <form id="download-options-form" class="preview-controls-col">
+                <fieldset>
+                  <legend>Format</legend>
+                  <div class="segmented-grid" role="radiogroup">
+                    <label class="segment-option">
+                      <input type="radio" name="dl_mode" value="video_audio" checked>
+                      <span>Video + audio</span>
+                    </label>
+                    <label class="segment-option">
+                      <input type="radio" name="dl_mode" value="audio">
+                      <span>Audio only</span>
+                    </label>
+                    <label class="segment-option">
+                      <input type="radio" name="dl_mode" value="video_only">
+                      <span>Video only</span>
+                    </label>
+                  </div>
+                </fieldset>
+
+                <!-- Clickable Quality Tiles -->
+                <fieldset id="quality-picker-wrap">
+                  <legend>Resolution</legend>
+                  <div id="quality-tiles" class="choice-tile-grid"></div>
+                </fieldset>
+
+                <!-- Clickable Audio Codec Tiles -->
+                <fieldset id="audio-picker-wrap" hidden>
+                  <legend>Audio codec</legend>
+                  <div id="audio-tiles" class="choice-tile-grid">
+                    <label class="choice-tile">
+                      <input type="radio" name="audio_format" value="mp3" checked>
+                      <span class="choice-title">MP3</span>
+                      <span class="choice-sub">320 kbps · Universal</span>
+                    </label>
+                    <label class="choice-tile">
+                      <input type="radio" name="audio_format" value="m4a">
+                      <span class="choice-title">M4A</span>
+                      <span class="choice-sub">AAC · Apple / Web</span>
+                    </label>
+                    <label class="choice-tile">
+                      <input type="radio" name="audio_format" value="flac">
+                      <span class="choice-title">FLAC</span>
+                      <span class="choice-sub">Lossless audio</span>
+                    </label>
+                    <label class="choice-tile">
+                      <input type="radio" name="audio_format" value="wav">
+                      <span class="choice-title">WAV</span>
+                      <span class="choice-sub">Uncompressed PCM</span>
+                    </label>
+                  </div>
+                </fieldset>
+
+                <!-- Optional Clip Trim & Metadata -->
+                <div class="studio-extras-grid">
+                  <fieldset id="clip-range-wrap" class="clip-fieldset">
+                    <legend>Clip range (optional)</legend>
+                    <div class="clip-inputs">
+                      <div class="clip-field">
+                        <label for="clip-start" class="visually-hidden">Start time</label>
+                        <input type="text" id="clip-start" name="clip_start" placeholder="0:00" autocorrect="off" spellcheck="false">
+                      </div>
+                      <span class="clip-sep" aria-hidden="true">to</span>
+                      <div class="clip-field">
+                        <label for="clip-end" class="visually-hidden">End time</label>
+                        <input type="text" id="clip-end" name="clip_end" placeholder="End" autocorrect="off" spellcheck="false">
+                      </div>
+                    </div>
+                  </fieldset>
+
+                  <fieldset class="extras-fieldset">
+                    <legend>Include</legend>
+                    <div class="extras-list">
+                      <label class="checkbox-inline">
+                        <input type="checkbox" id="opt-thumbnail" name="embed_thumbnail" checked>
+                        <span>Cover art</span>
+                      </label>
+                      <label class="checkbox-inline">
+                        <input type="checkbox" id="opt-metadata" name="embed_metadata" checked>
+                        <span>Tags</span>
+                      </label>
+                      <label class="checkbox-inline" id="opt-subs-wrap">
+                        <input type="checkbox" id="opt-subtitles" name="download_subtitles">
+                        <span>Subtitles</span>
+                      </label>
+                    </div>
+                  </fieldset>
+                </div>
+
+                <!-- Playlist Items Picker -->
+                <div id="playlist-panel" class="playlist-panel" hidden>
+                  <div class="playlist-toolbar">
+                    <span id="playlist-count-label" class="playlist-count"></span>
+                    <div class="playlist-select-actions">
+                      <button type="button" id="select-all-pl-btn" class="btn-link">Select all</button>
+                      <button type="button" id="select-none-pl-btn" class="btn-link">None</button>
+                    </div>
+                  </div>
+                  <div id="playlist-items" class="playlist-items"></div>
+                </div>
+
+                <div class="studio-cta-row">
+                  <button type="button" id="close-preview-btn" class="btn btn-ghost">Dismiss</button>
+                  <button type="submit" id="start-download-btn" class="btn btn-primary btn-lg">
+                    <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5"/>
+                      <path d="M5 19.5h14"/>
+                    </svg>
+                    <span id="start-download-label">Download</span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          </section>
+
+          <!-- Recent & Active Transfers (on Downloader view) -->
+          <section class="panel transfers-panel" aria-labelledby="recent-heading">
+            <div class="panel-bar">
+              <div class="panel-bar-title">
+                <h2 id="recent-heading">Recent transfers</h2>
+                <span id="queue-summary" class="mono-count">0</span>
+              </div>
+              <div class="panel-bar-actions">
+                <button type="button" id="view-all-transfers-btn" class="btn-link" hidden>View all</button>
+                <button type="button" id="clear-finished-btn" class="btn btn-ghost btn-sm" hidden>Clear finished</button>
+              </div>
+            </div>
+
+            <div id="queue-empty" class="empty-deck">
+              <div class="empty-frame" aria-hidden="true">
+                <span class="empty-timecode">00:00:00</span>
+              </div>
+              <p class="empty-title">No transfers yet</p>
+              <p class="empty-desc">Paste a video link above or drag one from your browser into this window</p>
+            </div>
+
+            <ul id="queue-list" class="queue-list" hidden></ul>
+          </section>
+        </section>
+
+        <!-- VIEW 2: YOUTUBE SEARCH -->
+        <section id="view-search" class="stage-view" hidden>
+          <div class="composer-card panel">
+            <search>
+              <form id="yt-search-form" class="composer-form" novalidate>
+                <label for="yt-search-input" class="visually-hidden">Search YouTube videos</label>
+                <div class="command-bar search-command-bar">
+                  <div class="command-input-wrap">
+                    <svg class="command-icon" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                      <circle cx="11" cy="11" r="7"/>
+                      <path d="m20 20-3.5-3.5"/>
+                    </svg>
+                    <input
+                      type="search"
+                      id="yt-search-input"
+                      name="query"
+                      placeholder="Search YouTube by title, artist, channel, or topic..."
+                      autocomplete="off"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck="false"
+                      enterkeyhint="search"
+                      aria-describedby="yt-search-error"
+                      required
+                    >
+                  </div>
+                  <button type="submit" id="yt-search-btn" class="btn btn-primary">
+                    <span>Search</span>
+                  </button>
+                </div>
+
+                <p id="yt-search-error" class="field-error" role="alert" hidden></p>
+
+                <div id="yt-search-loading" class="loading-bar" hidden>
+                  <span class="loading-text">Searching YouTube</span>
+                  <progress aria-label="Searching YouTube"></progress>
+                </div>
+              </form>
+            </search>
+          </div>
+
+          <div id="yt-search-empty" class="panel empty-deck">
+            <div class="empty-frame" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="7"/>
+                <path d="m20 20-3.5-3.5"/>
+              </svg>
+            </div>
+            <p class="empty-title">Find any video on YouTube</p>
+            <p class="empty-desc">Search by song, tutorial, podcast, or channel — then pick format or save right away</p>
+          </div>
+
+          <div id="yt-results-wrap" class="search-results-wrap" hidden>
+            <div class="search-results-head">
+              <span id="yt-results-meta" class="mono-count"></span>
+            </div>
+            <ul id="yt-results-grid" class="search-results-grid"></ul>
+            <div id="yt-scroll-sentinel" class="search-sentinel">
+              <div id="yt-more-loading" class="loading-bar search-more-loading" hidden>
+                <span class="loading-text">Loading more videos</span>
+                <progress aria-label="Loading more videos"></progress>
+              </div>
+              <p id="yt-end-note" class="field-hint" hidden>No more results</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: FULL TRANSFERS LIBRARY -->
+        <section id="view-transfers" class="stage-view" hidden>
+          <div class="panel transfers-panel">
+            <div class="library-toolbar">
+              <div class="filter-tabs" role="tablist" aria-label="Transfer status filter">
+                <button type="button" role="tab" class="filter-tab is-active" data-filter-tab="all" aria-selected="true">All</button>
+                <button type="button" role="tab" class="filter-tab" data-filter-tab="active" aria-selected="false">Active</button>
+                <button type="button" role="tab" class="filter-tab" data-filter-tab="completed" aria-selected="false">Completed</button>
+                <button type="button" role="tab" class="filter-tab" data-filter-tab="failed" aria-selected="false">Failed</button>
+              </div>
+              <search class="library-search">
+                <label for="transfer-search" class="visually-hidden">Filter transfers</label>
+                <input type="search" id="transfer-search" placeholder="Filter by title or format">
+              </search>
+            </div>
+
+            <div id="library-empty" class="empty-deck" hidden>
+              <div class="empty-frame" aria-hidden="true">
+                <span class="empty-timecode">--:--:--</span>
+              </div>
+              <p class="empty-title">No matching transfers</p>
+              <p class="empty-desc">Try switching filters or clearing your search query</p>
+            </div>
+
+            <ul id="library-list" class="queue-list"></ul>
+          </div>
+        </section>
+
+        <!-- VIEW 3: SETTINGS -->
+        <section id="view-settings" class="stage-view" hidden>
+          <form id="settings-form" class="settings-layout">
+            <div class="panel settings-section">
+              <div class="settings-section-head">
+                <h2>Files &amp; downloads</h2>
+                <p>Choose where Tapebox saves media and how files are named.</p>
+              </div>
+              <div class="settings-section-fields">
+                <div class="field-group">
+                  <label for="set-download-dir">Default download folder</label>
+                  <div class="input-with-btn">
+                    <input type="text" id="set-download-dir" name="download_dir" required>
+                    <button type="button" id="set-browse-dir-btn" class="btn btn-secondary">Browse</button>
+                  </div>
+                </div>
+
+                <div class="settings-grid">
+                  <div class="field-group">
+                    <label for="set-filename-style">File naming style</label>
+                    <select id="set-filename-style" name="filename_style">
+                      <option value="clean">Title only (Video Title.mp4)</option>
+                      <option value="channel_title">Channel - Title.mp4</option>
+                      <option value="title_quality">Title [1080p].mp4</option>
+                      <option value="title_id">Title [Video ID].mp4</option>
+                    </select>
+                  </div>
+
+                  <div class="field-group">
+                    <label for="set-concurrent">Simultaneous downloads</label>
+                    <select id="set-concurrent" name="concurrent_downloads">
+                      <option value="1">1 at a time</option>
+                      <option value="2">2 at a time</option>
+                      <option value="3">3 at a time</option>
+                      <option value="4">4 at a time</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="settings-grid">
+                  <div class="field-group">
+                    <label for="set-speed-limit">Speed limit (KB/s, 0 for unlimited)</label>
+                    <input type="number" id="set-speed-limit" name="speed_limit_kbps" min="0" step="100" value="0">
+                  </div>
+
+                  <div class="field-group">
+                    <label for="set-subs-lang">Preferred subtitle languages</label>
+                    <input type="text" id="set-subs-lang" name="subtitles_lang" placeholder="en" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="subs-hint">
+                    <span id="subs-hint" class="field-hint">Comma-separated codes such as en, es, ja</span>
+                  </div>
+                </div>
+
+                <label class="checkbox-card">
+                  <input type="checkbox" id="set-prefer-h264" name="prefer_h264">
+                  <span>
+                    <strong>Prefer H.264 MP4 up to 1080p</strong>
+                    <small>Ensures maximum compatibility with older TVs, phones, and built-in media players</small>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div class="panel settings-section">
+              <div class="settings-section-head">
+                <h2>Access &amp; appearance</h2>
+                <p>Use browser cookies for signed-in videos, pick your theme, or update yt-dlp.</p>
+              </div>
+              <div class="settings-section-fields">
+                <div class="field-group">
+                  <label for="set-cookies-browser">Browser cookies</label>
+                  <select id="set-cookies-browser" name="cookies_browser" aria-describedby="cookies-hint">
+                    <option value="none">None (public videos only)</option>
+                    <option value="chrome">Google Chrome</option>
+                    <option value="edge">Microsoft Edge</option>
+                    <option value="firefox">Mozilla Firefox</option>
+                    <option value="brave">Brave</option>
+                    <option value="opera">Opera</option>
+                    <option value="vivaldi">Vivaldi</option>
+                  </select>
+                  <span id="cookies-hint" class="field-hint">Close the selected browser if Windows locks its cookie database</span>
+                </div>
+
+                <fieldset class="theme-fieldset">
+                  <legend>Theme</legend>
+                  <div class="theme-radio-row">
+                    <label class="theme-option">
+                      <input type="radio" name="theme_choice" value="system">
+                      <span id="theme-system-label">System</span>
+                    </label>
+                    <label class="theme-option">
+                      <input type="radio" name="theme_choice" value="light">
+                      <span>Light</span>
+                    </label>
+                    <label class="theme-option">
+                      <input type="radio" name="theme_choice" value="dark">
+                      <span>Dark</span>
+                    </label>
+                  </div>
+                </fieldset>
+
+                <div class="update-box">
+                  <div>
+                    <strong>yt-dlp engine</strong>
+                    <p id="settings-ytdlp-version" class="field-hint">Checking version</p>
+                  </div>
+                  <button type="button" id="update-ytdlp-btn" class="btn btn-secondary btn-sm">Check for updates</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-save-bar">
+              <button type="submit" id="save-settings-btn" class="btn btn-primary">Save settings</button>
+            </div>
+          </form>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Drag & Drop Overlay -->
+  <div id="drop-overlay" class="drop-overlay" hidden aria-hidden="true">
+    <div class="drop-box">
+      <svg aria-hidden="true" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 4v11m0 0-4-4m4 4 4-4"/>
+        <path d="M4 19h16"/>
+      </svg>
+      <span>Drop link to load media</span>
+    </div>
+  </div>
+
+  <!-- Built-in Media Player Modal -->
+  <dialog id="player-dialog" class="modal-dialog modal-player" closedby="any" aria-labelledby="player-title">
+    <div class="dialog-content">
+      <div class="dialog-header">
+        <div class="player-head-meta">
+          <h2 id="player-title">Media preview</h2>
+          <span id="player-subtitle" class="mono-meta"></span>
+        </div>
+        <button type="button" id="close-player-btn" class="icon-close-btn" aria-label="Close player">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+            <path d="M18 6 6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </div>
+      <div class="player-stage">
+        <video id="player-video" class="player-media" controls playsinline hidden></video>
+        <audio id="player-audio" class="player-audio" controls hidden></audio>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" id="player-folder-btn" class="btn btn-secondary btn-sm">Show in folder</button>
+        <button type="button" id="player-external-btn" class="btn btn-primary btn-sm">Open in default app</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- YouTube Search Video Preview Modal -->
+  <dialog id="yt-player-dialog" class="modal-dialog modal-player" closedby="any" aria-labelledby="yt-player-title">
+    <div class="dialog-content">
+      <div class="dialog-header">
+        <div class="player-head-meta">
+          <h2 id="yt-player-title">YouTube preview</h2>
+          <span id="yt-player-meta" class="mono-meta"></span>
+        </div>
+        <button type="button" id="close-yt-player-btn" class="icon-close-btn" aria-label="Close YouTube player">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+            <path d="M18 6 6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </div>
+      <div class="yt-embed-wrap">
+        <iframe
+          id="yt-player-frame"
+          title="YouTube video player"
+          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+          referrerpolicy="strict-origin-when-cross-origin"
+          allowfullscreen
+        ></iframe>
+      </div>
+      <div class="dialog-footer yt-player-footer">
+        <a id="yt-player-open-link" class="btn btn-ghost btn-sm" href="#" target="_blank" rel="noopener noreferrer">Open on YouTube</a>
+        <div class="yt-player-actions">
+          <button type="button" id="yt-player-format-btn" class="btn btn-secondary btn-sm">Choose format</button>
+          <button type="button" id="yt-player-mp3-btn" class="btn btn-secondary btn-sm">Download MP3</button>
+          <button type="button" id="yt-player-mp4-btn" class="btn btn-primary btn-sm">Download MP4</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Quit Confirmation Dialog -->
+  <dialog id="quit-dialog" class="modal-dialog modal-sm" aria-labelledby="quit-title">
+    <div class="dialog-content">
+      <div class="dialog-header">
+        <h2 id="quit-title">Active downloads in progress</h2>
+      </div>
+      <div class="dialog-body">
+        <p id="quit-message" class="quit-body-text">Active downloads are still running. Quitting now will stop them.</p>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" id="quit-keep-btn" class="btn btn-secondary">Keep running</button>
+        <button type="button" id="quit-force-btn" class="btn btn-danger">Stop &amp; quit</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Accessible Live Region & Toast Notifications -->
+  <div id="sr-status" class="visually-hidden" role="status" aria-live="polite"></div>
+  <div id="toast-region" class="toast-stack" popover="manual" role="region" aria-label="Notifications"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
