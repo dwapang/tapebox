@@ -1,14 +1,8 @@
 # Local runtime & personal user data (never commit user history/settings)
 data/
-__pycache__/
-*.pyc
 *.log
 
-# Build & release artifacts
-build/
-dist/
-release/
-*.spec
+# Rust / Tauri build & staged tool binaries
 tapebox-rs/src-tauri/target/
 tapebox-rs/src-tauri/gen/
 tapebox-rs/src-tauri/bin/

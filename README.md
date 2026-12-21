@@ -66,7 +66,7 @@ See [tapebox-rs/README.md](tapebox-rs/README.md) for testing and headless server
 
 ## Legacy Python Version
 
-The original Python edition (`app.py`, `static/`, `build_release.ps1`) remains in the repository root for reference and is available as prebuilt binaries on the [v1.0.1 release](https://github.com/dwapang/tapebox/releases/tag/v1.0.1). New releases are built from `tapebox-rs/`.
+The original Python edition (`v1.0.1` and earlier) has been removed from `main` and remains available via the [v1.0.1 release](https://github.com/dwapang/tapebox/releases/tag/v1.0.1) and git tag `v1.0.1`.
 
 ## License
 
