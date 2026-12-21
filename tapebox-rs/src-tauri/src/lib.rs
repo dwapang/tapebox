@@ -197,4 +197,37 @@ mod tests {
         assert!(text.contains("\"ok\": true"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_prefer_h264_default_and_selectors() {
+        assert!(crate::models::Settings::default().prefer_h264);
+        assert!(
+            crate::manager::video_format_selector("video_audio", "best", true)
+                .starts_with("bv*[vcodec^=avc1]+ba[ext=m4a]/")
+        );
+        assert!(
+            crate::manager::video_format_selector("video_audio", "1080", true)
+                .starts_with("bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/")
+        );
+        assert!(
+            !crate::manager::video_format_selector("video_audio", "2160", true)
+                .contains("avc1")
+        );
+        assert!(
+            crate::manager::video_format_selector("video_only", "best", true)
+                .starts_with("bv*[vcodec^=avc1]/")
+        );
+        assert!(
+            crate::manager::video_format_selector("video_only", "1080", true)
+                .starts_with("bv*[height<=1080][vcodec^=avc1]/")
+        );
+        assert_eq!(
+            crate::manager::video_format_selector("video_only", "best", false),
+            "bv*"
+        );
+        assert!(
+            !crate::manager::video_format_selector("video_only", "2160", true)
+                .contains("avc1")
+        );
+    }
 }

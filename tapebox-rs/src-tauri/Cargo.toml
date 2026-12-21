@@ -1,6 +1,6 @@
 [package]
 name = "tapebox"
-version = "2.0.0"
+version = "2.0.1"
 description = "Modern personal desktop media downloader powered by yt-dlp and ffmpeg"
 authors = ["dwapang"]
 edition = "2021"

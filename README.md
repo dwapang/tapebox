@@ -9,13 +9,13 @@ A native Windows desktop video and audio downloader built with **Rust** and **Ta
 
 ## Download (Windows x64)
 
-Get the latest release from [**GitHub Releases**](https://github.com/dwapang/tapebox/releases/latest), or use a direct link for **v2.0.0**:
+Get the latest release from [**GitHub Releases**](https://github.com/dwapang/tapebox/releases/latest), or use a direct link for **v2.0.1**:
 
 | Edition | Download | Best for |
 | :--- | :--- | :--- |
-| **Installer (Recommended)** | [Tapebox-Setup-v2.0.0-win64.exe](https://github.com/dwapang/tapebox/releases/download/v2.0.0/Tapebox-Setup-v2.0.0-win64.exe) | Per-user install (no admin required), Start Menu & Windows Search shortcut, built-in uninstaller |
-| **Portable ZIP** | [Tapebox-Portable-v2.0.0-win64.zip](https://github.com/dwapang/tapebox/releases/download/v2.0.0/Tapebox-Portable-v2.0.0-win64.zip) | Extract anywhere and run `tapebox.exe` |
-| **Checksums** | [SHA256SUMS.txt](https://github.com/dwapang/tapebox/releases/download/v2.0.0/SHA256SUMS.txt) | Verify download integrity (`Get-FileHash -Algorithm SHA256` / `sha256sum -c`) |
+| **Installer (Recommended)** | [Tapebox-Setup-v2.0.1-win64.exe](https://github.com/dwapang/tapebox/releases/download/v2.0.1/Tapebox-Setup-v2.0.1-win64.exe) | Per-user install (no admin required), Start Menu & Windows Search shortcut, built-in uninstaller |
+| **Portable ZIP** | [Tapebox-Portable-v2.0.1-win64.zip](https://github.com/dwapang/tapebox/releases/download/v2.0.1/Tapebox-Portable-v2.0.1-win64.zip) | Extract anywhere and run `tapebox.exe` |
+| **Checksums** | [SHA256SUMS.txt](https://github.com/dwapang/tapebox/releases/download/v2.0.1/SHA256SUMS.txt) | Verify download integrity (`Get-FileHash -Algorithm SHA256` / `sha256sum -c`) |
 
 ### What's included
 - **Zero extra setup:** Bundles `yt-dlp`, `ffmpeg`, and `ffprobe` directly inside `bin/` — no Python or separate FFmpeg install needed.

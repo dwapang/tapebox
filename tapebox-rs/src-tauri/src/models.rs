@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const APP_NAME: &str = "Tapebox";
-pub const APP_VERSION: &str = "2.0.0";
+pub const APP_VERSION: &str = "2.0.1";
 
 pub const ALLOWED_BROWSERS: &[&str] = &[
     "none", "chrome", "edge", "firefox", "brave", "opera", "vivaldi",
@@ -55,7 +55,7 @@ impl Default for Settings {
             embed_thumbnail: true,
             subtitles_lang: "en".to_string(),
             speed_limit_kbps: 0,
-            prefer_h264: false,
+            prefer_h264: true,
         }
     }
 }

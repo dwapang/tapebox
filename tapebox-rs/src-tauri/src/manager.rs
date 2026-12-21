@@ -1254,7 +1254,6 @@ impl DownloadManager {
         let quality = snapshot.quality.as_str();
         let audio_format = snapshot.audio_format.as_str();
         let prefer_h264 = settings.prefer_h264;
-        let q_num = quality.parse::<u64>().ok();
 
         if mode == "audio" {
             args.extend(["-f".to_string(), "ba/b".to_string()]);
@@ -1270,32 +1269,12 @@ impl DownloadManager {
                 args.push("--embed-thumbnail".to_string());
             }
         } else if mode == "video_only" {
-            let fmt = if let Some(h) = q_num {
-                format!("bv*[height<={h}]/bv*")
-            } else if prefer_h264 {
-                "bv*[ext=mp4]/bv*".to_string()
-            } else {
-                "bv*".to_string()
-            };
+            let fmt = video_format_selector(mode, quality, prefer_h264);
             args.extend(["-f".to_string(), fmt]);
             args.extend(["--merge-output-format".to_string(), "mp4".to_string()]);
         } else {
             // Prefer MP4-compatible AAC (m4a) so stream-copy clipping and MP4 muxing stay fast.
-            let fmt = if let Some(h) = q_num {
-                if prefer_h264 && h <= 1080 {
-                    format!(
-                        "bv*[height<={h}][vcodec^=avc1]+ba[ext=m4a]/bv*[height<={h}]+ba[ext=m4a]/bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"
-                    )
-                } else {
-                    format!(
-                        "bv*[height<={h}]+ba[ext=m4a]/bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"
-                    )
-                }
-            } else if prefer_h264 {
-                "bv*[vcodec^=avc1]+ba[ext=m4a]/bv*+ba[ext=m4a]/bv*+ba/b".to_string()
-            } else {
-                "bv*+ba[ext=m4a]/bv*+ba/b".to_string()
-            };
+            let fmt = video_format_selector(mode, quality, prefer_h264);
             args.extend(["-f".to_string(), fmt]);
             args.extend(["--merge-output-format".to_string(), "mp4".to_string()]);
             if snapshot.embed_metadata {
@@ -1922,4 +1901,33 @@ fn expand_tilde(raw: &str) -> PathBuf {
         }
     }
     PathBuf::from(raw)
+}
+
+pub(crate) fn video_format_selector(mode: &str, quality: &str, prefer_h264: bool) -> String {
+    let q_num = quality.parse::<u64>().ok();
+    if mode == "video_only" {
+        if let Some(h) = q_num {
+            if prefer_h264 && h <= 1080 {
+                format!("bv*[height<={h}][vcodec^=avc1]/bv*[height<={h}]/bv*")
+            } else {
+                format!("bv*[height<={h}]/bv*")
+            }
+        } else if prefer_h264 {
+            "bv*[vcodec^=avc1]/bv*[ext=mp4]/bv*".to_string()
+        } else {
+            "bv*".to_string()
+        }
+    } else if let Some(h) = q_num {
+        if prefer_h264 && h <= 1080 {
+            format!(
+                "bv*[height<={h}][vcodec^=avc1]+ba[ext=m4a]/bv*[height<={h}]+ba[ext=m4a]/bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"
+            )
+        } else {
+            format!("bv*[height<={h}]+ba[ext=m4a]/bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b")
+        }
+    } else if prefer_h264 {
+        "bv*[vcodec^=avc1]+ba[ext=m4a]/bv*+ba[ext=m4a]/bv*+ba/b".to_string()
+    } else {
+        "bv*+ba[ext=m4a]/bv*+ba/b".to_string()
+    }
 }
